@@ -40,6 +40,8 @@ interface Props {
   onChangeCustomGuruMapelText: (v: string) => void;
   kelasGuru: string;
   onChangeKelasGuru: (v: string) => void;
+  selectedKelasList: string[];
+  onChangeSelectedKelasList: (v: string[]) => void;
   isCustomGuruKelas: boolean;
   onToggleCustomGuruKelas: () => void;
   customGuruKelasText: string;
@@ -61,6 +63,7 @@ interface Props {
   loading: boolean;
   onUploadKeyExcel: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
   onSaveExamManual: () => Promise<void>;
+  onCloneExamToClasses?: (sourceExam: Exam, targetClasses: string[]) => Promise<void>;
   onDeleteExam: (id: string) => Promise<void>;
   onDownloadKeyTemplate: () => void;
   onImportStudents?: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
@@ -88,6 +91,8 @@ export default function ExamPage({
   onChangeCustomGuruMapelText,
   kelasGuru,
   onChangeKelasGuru,
+  selectedKelasList,
+  onChangeSelectedKelasList,
   isCustomGuruKelas,
   onToggleCustomGuruKelas,
   customGuruKelasText,
@@ -109,6 +114,7 @@ export default function ExamPage({
   loading,
   onUploadKeyExcel,
   onSaveExamManual,
+  onCloneExamToClasses,
   onDeleteExam,
   onDownloadKeyTemplate,
   onImportStudents,
@@ -125,25 +131,83 @@ export default function ExamPage({
 
   const [filterKelasCard, setFilterKelasCard] = useState<string>('SEMUA');
   const [printClassOverrideByExam, setPrintClassOverrideByExam] = useState<Record<string, string>>({});
+  const [printMultiClassesByExam, setPrintMultiClassesByExam] = useState<Record<string, string[]>>({});
   const [autoLock100, setAutoLock100] = useState<boolean>(true);
 
   const registeredStudentClasses = React.useMemo(() => {
     return Array.from(new Set(students.map((s) => s.kelas.trim()).filter(Boolean))).sort();
   }, [students]);
 
+  const selectableClassOptions = React.useMemo(() => {
+    return Array.from(
+      new Set([
+        ...allClassOptions,
+        ...registeredStudentClasses,
+        ...selectedKelasList,
+      ].map((c) => c.trim()).filter(Boolean))
+    );
+  }, [allClassOptions, registeredStudentClasses, selectedKelasList]);
+
+  const effectiveSelectedKelasList = React.useMemo(() => {
+    const customParsed = isCustomGuruKelas
+      ? customGuruKelasText
+          .split(/[,;]+/)
+          .map((c) => c.trim())
+          .filter(Boolean)
+      : [];
+    const combined = Array.from(new Set([...selectedKelasList, ...customParsed].filter(Boolean)));
+    if (combined.length > 0) return combined;
+    return [kelasGuru || selectableClassOptions[0] || 'Kelas 10'];
+  }, [selectedKelasList, isCustomGuruKelas, customGuruKelasText, kelasGuru, selectableClassOptions]);
+
+  function toggleKelasCheckbox(kls: string) {
+    const exists = selectedKelasList.includes(kls);
+    let next: string[];
+    if (exists) {
+      if (selectedKelasList.length <= 1) {
+        next = [kls];
+      } else {
+        next = selectedKelasList.filter((item) => item !== kls);
+      }
+    } else {
+      next = [...selectedKelasList, kls];
+    }
+    onChangeSelectedKelasList(next);
+    if (next[0]) {
+      onChangeKelasGuru(next[0]);
+      const sample = kls || next[0];
+      if (sample.includes('10')) onChangeJenjangGuruFilter('Kelas 10');
+      else if (sample.includes('11')) onChangeJenjangGuruFilter('Kelas 11');
+      else if (sample.includes('12')) onChangeJenjangGuruFilter('Kelas 12');
+    }
+  }
+
+  function handleAddCustomClassesToSelection() {
+    const parsed = customGuruKelasText
+      .split(/[,;]+/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (parsed.length === 0) return;
+    const next = Array.from(new Set([...selectedKelasList, ...parsed]));
+    onChangeSelectedKelasList(next);
+    onChangeKelasGuru(parsed[0]);
+    onChangeCustomGuruKelasText('');
+    if (isCustomGuruKelas) {
+      onToggleCustomGuruKelas();
+    }
+  }
+
   const visibleExams =
     filterKelasCard === 'SEMUA'
       ? exams
       : exams.filter((e) => e.kelas === filterKelasCard);
 
-  function resolveStudentsForExamPrint(ex: Exam): {
+  function resolveStudentsForSingleClass(requestedKelasRaw: string, allowGradeFallback = false): {
     targetKelasLabel: string;
     targetStudents: Student[];
     hasRegisteredRoster: boolean;
   } {
-    const overrideKelas = printClassOverrideByExam[ex.id];
-    const requestedKelas = (overrideKelas || ex.kelas || 'Kelas 10').trim();
-
+    const requestedKelas = (requestedKelasRaw || 'Kelas 10').trim();
     const exactMatch = students.filter(
       (s) => s.kelas.trim().toLowerCase() === requestedKelas.toLowerCase()
     );
@@ -159,20 +223,22 @@ export default function ExamPage({
       };
     }
 
-    const gradeNumberMatch = requestedKelas.match(/\b(10|11|12|X|XI|XII)\b/i);
-    if (gradeNumberMatch && !overrideKelas) {
-      const gradeToken = gradeNumberMatch[1].toUpperCase();
-      const matchingRombelStudents = students.filter((s) =>
-        s.kelas.toUpperCase().includes(gradeToken)
-      );
-      if (matchingRombelStudents.length > 0) {
-        const firstRombel = matchingRombelStudents[0].kelas;
-        const rombelList = matchingRombelStudents.filter((s) => s.kelas === firstRombel);
-        return {
-          targetKelasLabel: firstRombel,
-          targetStudents: rombelList,
-          hasRegisteredRoster: true,
-        };
+    if (allowGradeFallback) {
+      const gradeNumberMatch = requestedKelas.match(/\b(10|11|12|X|XI|XII)\b/i);
+      if (gradeNumberMatch) {
+        const gradeToken = gradeNumberMatch[1].toUpperCase();
+        const matchingRombelStudents = students.filter((s) =>
+          s.kelas.toUpperCase().includes(gradeToken)
+        );
+        if (matchingRombelStudents.length > 0) {
+          const firstRombel = matchingRombelStudents[0].kelas;
+          const rombelList = matchingRombelStudents.filter((s) => s.kelas === firstRombel);
+          return {
+            targetKelasLabel: firstRombel,
+            targetStudents: rombelList,
+            hasRegisteredRoster: true,
+          };
+        }
       }
     }
 
@@ -183,9 +249,53 @@ export default function ExamPage({
     };
   }
 
+  function resolveStudentsForExamPrint(ex: Exam): {
+    targetKelasLabel: string;
+    targetStudents: Student[];
+    hasRegisteredRoster: boolean;
+  } {
+    const overrideKelas = printClassOverrideByExam[ex.id];
+    const requestedKelas = (overrideKelas || ex.kelas || 'Kelas 10').trim();
+    return resolveStudentsForSingleClass(requestedKelas, !overrideKelas);
+  }
+
+  function resolveStudentsForMultiClasses(ex: Exam, classList: string[]): {
+    targetKelasLabel: string;
+    targetStudents: Student[];
+    hasRegisteredRoster: boolean;
+    selectedClasses: string[];
+  } {
+    const cleanClasses = Array.from(new Set(classList.map((c) => c.trim()).filter(Boolean)));
+    if (cleanClasses.length === 0) {
+      const single = resolveStudentsForExamPrint(ex);
+      return { ...single, selectedClasses: [single.targetKelasLabel] };
+    }
+    if (cleanClasses.length === 1) {
+      const single = resolveStudentsForSingleClass(cleanClasses[0], false);
+      return { ...single, selectedClasses: [single.targetKelasLabel] };
+    }
+    const combinedStudents: Student[] = [];
+    let anyRegistered = false;
+    for (const kls of cleanClasses) {
+      const resolved = resolveStudentsForSingleClass(kls, false);
+      if (resolved.hasRegisteredRoster) anyRegistered = true;
+      combinedStudents.push(...resolved.targetStudents);
+    }
+    return {
+      targetKelasLabel:
+        cleanClasses.length <= 3
+          ? cleanClasses.join(', ')
+          : `${cleanClasses.length} Kelas (${cleanClasses.slice(0, 2).join(', ')}...)`,
+      targetStudents: combinedStudents,
+      hasRegisteredRoster: anyRegistered,
+      selectedClasses: cleanClasses,
+    };
+  }
+
   function openEditExamModal(ex: Exam) {
     onSelectExamId(ex.id);
     onChangeKelasGuru(ex.kelas);
+    onChangeSelectedKelasList([ex.kelas]);
     onChangeMapelGuru(ex.mapel);
     onChangeNamaUjian(ex.namaUjian);
     onChangeJumlahSoal(ex.jumlahSoal);
@@ -569,60 +679,155 @@ export default function ExamPage({
 
             {manageTab === 'cetak' ? (
               (() => {
-                const { targetKelasLabel, targetStudents, hasRegisteredRoster } =
-                  resolveStudentsForExamPrint(activeManagedExam);
+                const currentExamId = activeManagedExam.id;
+                const defaultSingle = resolveStudentsForExamPrint(activeManagedExam);
+                const availablePrintClasses = Array.from(
+                  new Set([
+                    defaultSingle.targetKelasLabel,
+                    activeManagedExam.kelas,
+                    ...registeredStudentClasses,
+                    ...allClassOptions,
+                  ].filter(Boolean))
+                );
+                const checkedPrintClasses =
+                  printMultiClassesByExam[currentExamId] &&
+                  printMultiClassesByExam[currentExamId].length > 0
+                    ? printMultiClassesByExam[currentExamId]
+                    : [defaultSingle.targetKelasLabel];
+
+                const {
+                  targetKelasLabel,
+                  targetStudents,
+                  hasRegisteredRoster,
+                  selectedClasses,
+                } = resolveStudentsForMultiClasses(activeManagedExam, checkedPrintClasses);
+
+                function togglePrintClass(kls: string) {
+                  const exists = checkedPrintClasses.includes(kls);
+                  let next: string[];
+                  if (exists) {
+                    next =
+                      checkedPrintClasses.length <= 1
+                        ? [kls]
+                        : checkedPrintClasses.filter((c) => c !== kls);
+                  } else {
+                    next = [...checkedPrintClasses, kls];
+                  }
+                  setPrintMultiClassesByExam((prev) => ({
+                    ...prev,
+                    [currentExamId]: next,
+                  }));
+                  if (next[0]) {
+                    setPrintClassOverrideByExam((prev) => ({
+                      ...prev,
+                      [currentExamId]: next[0],
+                    }));
+                  }
+                }
+
                 return (
                   <div className="space-y-4">
-                    {/* Pengaturan Kelas / Rombel untuk Identitas LJK Lengkap */}
+                    {/* Pengaturan Multi-Kelas / Rombel untuk Identitas LJK Lengkap & Salin Paket */}
                     <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <span className="font-bold text-slate-800 block">
-                            Kelas / Rombel pada Identitas LJK
+                            Pilih Kelas / Rombel LJK (Bisa Centang &gt;1 Kelas)
                           </span>
                           <span className="text-slate-500">
+                            {selectedClasses.length} Kelas dipilih ({targetKelasLabel}) ·{' '}
                             {hasRegisteredRoster
-                              ? `Terhubung dengan ${targetStudents.length} nama siswa terdaftar`
-                              : `Menggunakan ${targetStudents.length} nomor presensi cadangan`}
+                              ? `${targetStudents.length} nama siswa terdaftar`
+                              : `${targetStudents.length} nomor presensi`}
                           </span>
                         </div>
 
-                        {registeredStudentClasses.length > 0 && (
-                          <select
-                            value={
-                              printClassOverrideByExam[activeManagedExam.id] ||
-                              targetKelasLabel
-                            }
-                            onChange={(e) =>
-                              setPrintClassOverrideByExam((prev) => ({
-                                ...prev,
-                                [activeManagedExam.id]: e.target.value,
-                              }))
-                            }
-                            className="border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900"
-                          >
-                            {!registeredStudentClasses.includes(
-                              activeManagedExam.kelas
-                            ) && (
-                              <option value={activeManagedExam.kelas}>
-                                {activeManagedExam.kelas} (Default)
-                              </option>
-                            )}
-                            {registeredStudentClasses.map((kls) => (
-                              <option key={kls} value={kls}>
-                                {kls} (
-                                {students.filter((s) => s.kelas === kls).length}{' '}
-                                Siswa)
-                              </option>
-                            ))}
-                          </select>
+                        {availablePrintClasses.length > 1 && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPrintMultiClassesByExam((prev) => ({
+                                  ...prev,
+                                  [activeManagedExam.id]: availablePrintClasses,
+                                }))
+                              }
+                              className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                            >
+                              Centang Semua ({availablePrintClasses.length})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPrintMultiClassesByExam((prev) => ({
+                                  ...prev,
+                                  [activeManagedExam.id]: [defaultSingle.targetKelasLabel],
+                                }))
+                              }
+                              className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                            >
+                              Reset
+                            </button>
+                          </div>
                         )}
                       </div>
+
+                      {/* Daftar Checkbox Kelas untuk Cetak Sekaligus / Terapkan Kunci */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto p-1 bg-white border border-slate-200 rounded-lg">
+                        {availablePrintClasses.map((kls) => {
+                          const isChecked = checkedPrintClasses.includes(kls);
+                          const studentCount = students.filter(
+                            (s) => s.kelas.trim().toLowerCase() === kls.toLowerCase()
+                          ).length;
+                          return (
+                            <label
+                              key={kls}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs cursor-pointer transition-colors ${
+                                isChecked
+                                  ? 'bg-blue-50 border-blue-400 text-blue-950 font-bold'
+                                  : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() => togglePrintClass(kls)}
+                                  className="rounded text-blue-600 shrink-0"
+                                />
+                                <span className="truncate">{kls}</span>
+                              </div>
+                              <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                                {studentCount > 0 ? `${studentCount} Siswa` : `${guruPrintJumlahSiswa} LJK`}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+
+                      {/* Tombol 1-Klik Terapkan / Salin Kunci Jawaban ke Kelas Tercentang Lainnya */}
+                      {onCloneExamToClasses && selectedClasses.length > 1 && (
+                        <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-lg flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-blue-900 font-medium">
+                            Ingin kunci jawaban <strong>{activeManagedExam.mapel}</strong> otomatis dibuat juga untuk {selectedClasses.length} kelas yang dicentang?
+                          </span>
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() =>
+                              onCloneExamToClasses(activeManagedExam, selectedClasses)
+                            }
+                            className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-bold cursor-pointer shrink-0"
+                          >
+                            + Buat Paket Ujian ke {selectedClasses.length} Kelas Ini
+                          </button>
+                        </div>
+                      )}
 
                       {!hasRegisteredRoster && (
                         <div className="flex items-center justify-between pt-2 border-t border-slate-200/80">
                           <span className="text-slate-600">
-                            Jumlah Lembar Siswa (Jika belum upload daftar siswa):
+                            Jumlah Lembar per Kelas (Jika belum upload daftar siswa):
                           </span>
                           <input
                             type="number"
@@ -677,7 +882,7 @@ export default function ExamPage({
                         onClick={() => {
                           const examForPrint: Exam = {
                             ...activeManagedExam,
-                            kelas: targetKelasLabel,
+                            kelas: selectedClasses[0] || targetKelasLabel,
                           };
                           generateTwoInOneLJKPdf({
                             mapel: activeManagedExam.mapel,
@@ -689,7 +894,7 @@ export default function ExamPage({
                           }).then((ok) => {
                             if (ok) {
                               showNotification(
-                                `PDF LJK Hitam Putih 2-in-1 ${activeManagedExam.mapel} (${targetKelasLabel} · ${targetStudents.length} Siswa) berhasil diunduh!`
+                                `PDF LJK Hitam Putih 2-in-1 ${activeManagedExam.mapel} (${selectedClasses.length} Kelas · ${targetStudents.length} Siswa) berhasil diunduh!`
                               );
                             }
                           });
@@ -698,7 +903,9 @@ export default function ExamPage({
                       >
                         <div className="flex items-center gap-1.5 text-xs font-bold">
                           <FileDown className="w-4 h-4 shrink-0" />
-                          <span>Cetak LJK Kosong (2-in-1)</span>
+                          <span>
+                            Cetak LJK Kosong ({selectedClasses.length} Kelas · {targetStudents.length} Siswa)
+                          </span>
                         </div>
                         <p className="text-[11px] text-emerald-100 leading-snug">
                           PDF Hitam Putih (1 A4 = 2 Siswa) lengkap Nama Siswa, Kelas &amp; QR
@@ -710,7 +917,7 @@ export default function ExamPage({
                         onClick={() => {
                           const examForPrint: Exam = {
                             ...activeManagedExam,
-                            kelas: targetKelasLabel,
+                            kelas: selectedClasses[0] || targetKelasLabel,
                           };
                           generateShadedExamLJKPdf({
                             exam: examForPrint,
@@ -719,7 +926,7 @@ export default function ExamPage({
                           }).then((ok) => {
                             if (ok) {
                               showNotification(
-                                `PDF LJK Berarsir Jawaban ${activeManagedExam.mapel} (${targetKelasLabel} · ${targetStudents.length} Siswa) berhasil diunduh!`
+                                `PDF LJK Berarsir Jawaban ${activeManagedExam.mapel} (${selectedClasses.length} Kelas · ${targetStudents.length} Siswa) berhasil diunduh!`
                               );
                             }
                           });
@@ -728,7 +935,9 @@ export default function ExamPage({
                       >
                         <div className="flex items-center gap-1.5 text-xs font-bold">
                           <CheckSquare className="w-4 h-4 shrink-0" />
-                          <span>Cetak LJK Arsiran Jawaban</span>
+                          <span>
+                            Cetak LJK Arsiran ({selectedClasses.length} Kelas · {targetStudents.length} Siswa)
+                          </span>
                         </div>
                         <p className="text-[11px] text-slate-300 leading-snug">
                           PDF LJK dengan bulatan terarsir otomatis sesuai kunci jawaban
@@ -910,7 +1119,7 @@ export default function ExamPage({
                   Buat / Edit Paket Ujian &amp; Kunci Jawaban LJK
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Upload template Excel kunci jawaban otomatis atau isi manual di bawah
+                  Bisa centang lebih dari satu kelas sekaligus agar pembuatan paket ujian cepat &amp; mudah
                 </p>
               </div>
               <button
@@ -930,7 +1139,7 @@ export default function ExamPage({
                     Cara Cepat — Upload Kunci Jawaban LJK Otomatis (.xlsx)
                   </span>
                   <span className="text-[11px] text-emerald-800">
-                    Otomatis membaca Mata Pelajaran, Kelas, Nama Ujian, Jumlah Soal &amp; Kunci
+                    Otomatis diterapkan ke <strong>{effectiveSelectedKelasList.length} kelas yang dicentang</strong> ({effectiveSelectedKelasList.join(', ')})
                   </span>
                 </div>
                 <button
@@ -944,7 +1153,9 @@ export default function ExamPage({
               </div>
               <label className="inline-flex items-center justify-center gap-2 w-full py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl cursor-pointer transition-colors">
                 <FileSpreadsheet className="w-4 h-4 shrink-0" />
-                <span>Pilih &amp; Upload File Excel Kunci Jawaban LJK (.xlsx)</span>
+                <span>
+                  Upload Excel Kunci Jawaban ke {effectiveSelectedKelasList.length} Kelas Terpilih (.xlsx)
+                </span>
                 <input
                   type="file"
                   accept=".xlsx,.xls"
@@ -959,47 +1170,128 @@ export default function ExamPage({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="font-semibold text-slate-700">1. Kelas / Rombel Ujian</label>
-                  <button
-                    type="button"
-                    onClick={onToggleCustomGuruKelas}
-                    className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
-                  >
-                    {isCustomGuruKelas ? 'Pilih Daftar' : '+ Ketik Rombel'}
-                  </button>
+              <div className="sm:col-span-2 p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <label className="font-bold text-slate-800 block">
+                      1. Pilih Kelas / Rombel Ujian (Bisa Centang Lebih dari Satu Kelas)
+                    </label>
+                    <span className="text-[11px] text-slate-500">
+                      Tercentang:{' '}
+                      <strong className="text-blue-700">
+                        {effectiveSelectedKelasList.length} Kelas ({effectiveSelectedKelasList.join(', ')})
+                      </strong>
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selectableClassOptions.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onChangeSelectedKelasList(selectableClassOptions);
+                            if (selectableClassOptions[0]) {
+                              onChangeKelasGuru(selectableClassOptions[0]);
+                            }
+                          }}
+                          className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                        >
+                          Centang Semua ({selectableClassOptions.length})
+                        </button>
+                        {selectableClassOptions.filter((c) => c.includes('10')).length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const k10 = selectableClassOptions.filter((c) => c.includes('10'));
+                              onChangeSelectedKelasList(k10);
+                              if (k10[0]) onChangeKelasGuru(k10[0]);
+                              onChangeJenjangGuruFilter('Kelas 10');
+                            }}
+                            className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          >
+                            Semua Kelas 10
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const first = selectableClassOptions[0] || 'Kelas 10';
+                            onChangeSelectedKelasList([first]);
+                            onChangeKelasGuru(first);
+                          }}
+                          className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                        >
+                          Reset (1 Kelas)
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onToggleCustomGuruKelas}
+                      className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
+                    >
+                      {isCustomGuruKelas ? 'Tutup Input' : '+ Tambah / Ketik Kelas'}
+                    </button>
+                  </div>
                 </div>
-                {isCustomGuruKelas ? (
-                  <input
-                    type="text"
-                    value={customGuruKelasText}
-                    onChange={(e) => onChangeCustomGuruKelasText(e.target.value)}
-                    placeholder="Mis: 10 ALI BIN ABI THALIB / XI IPA 1"
-                    className="w-full border border-blue-500 rounded-lg px-3 py-2 text-xs font-semibold text-slate-900"
-                  />
-                ) : (
-                  <select
-                    value={kelasGuru}
-                    onChange={(e) => {
-                      const kls = e.target.value;
-                      onChangeKelasGuru(kls);
-                      if (kls.includes('10')) onChangeJenjangGuruFilter('Kelas 10');
-                      else if (kls.includes('11')) onChangeJenjangGuruFilter('Kelas 11');
-                      else if (kls.includes('12')) onChangeJenjangGuruFilter('Kelas 12');
-                    }}
-                    className="w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-xs font-semibold text-slate-900"
-                  >
-                    {allClassOptions.map((kls) => (
-                      <option key={kls} value={kls}>
-                        {kls}
-                      </option>
-                    ))}
-                  </select>
+
+                {isCustomGuruKelas && (
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={customGuruKelasText}
+                      onChange={(e) => onChangeCustomGuruKelasText(e.target.value)}
+                      placeholder="Ketik 1 atau beberapa kelas pisahkan koma (Mis: 10 A, 10 B, 10 C)"
+                      className="flex-1 border border-blue-500 bg-white rounded-lg px-3 py-2 text-xs font-semibold text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddCustomClassesToSelection}
+                      className="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold cursor-pointer shrink-0"
+                    >
+                      + Tambahkan &amp; Centang
+                    </button>
+                  </div>
                 )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto p-1 bg-white border border-slate-200 rounded-lg">
+                  {selectableClassOptions.map((kls) => {
+                    const isChecked = selectedKelasList.includes(kls);
+                    const countSiswa = students.filter(
+                      (s) => s.kelas.trim().toLowerCase() === kls.toLowerCase()
+                    ).length;
+
+                    return (
+                      <label
+                        key={kls}
+                        className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${
+                          isChecked
+                            ? 'bg-blue-50 border-blue-500 text-blue-950 font-bold shadow-2xs'
+                            : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleKelasCheckbox(kls)}
+                            className="rounded text-blue-600 shrink-0"
+                          />
+                          <span className="truncate">{kls}</span>
+                        </div>
+                        {countSiswa > 0 && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 bg-white border border-slate-200 rounded text-slate-600 shrink-0">
+                            {countSiswa} Siswa
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
 
-              <div>
+              <div className="sm:col-span-2">
                 <label className="block font-semibold text-slate-700 mb-1">
                   2. Filter Jenjang Mapel
                 </label>
@@ -1370,7 +1662,7 @@ export default function ExamPage({
                 }}
                 className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
               >
-                Simpan Paket Ujian
+                Simpan Paket Ujian ({effectiveSelectedKelasList.length} Kelas)
               </button>
             </div>
           </div>

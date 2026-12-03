@@ -1340,25 +1340,28 @@ export function processCameraFrame(
     student = resolveStudentFromQrPayload(qrPayload, students, exam.kelas);
   }
 
-  // Cocokkan paket ujian secara otomatis jika QR lembar LJK menyebutkan Mapel / Exam ID berbeda dari dropdown awal
+  // Cocokkan paket ujian secara otomatis berdasarkan Mapel + Kelas Siswa pada QR LJK agar scan lintas banyak kelas berjalan instan
   let gradingExam: Exam = exam;
-  if (allExams.length > 0 && (detectedExamId || detectedMapel)) {
-    const byId = detectedExamId ? allExams.find((e) => e.id === detectedExamId) : undefined;
+  if (allExams.length > 0 && (detectedExamId || detectedMapel || student?.kelas)) {
+    const targetMapel = (detectedMapel || exam.mapel || '').trim().toLowerCase();
+    const targetKelas = (student?.kelas || qrPayload?.kls || '').trim().toLowerCase();
+
     const byMapelAndClass =
-      !byId && detectedMapel && student?.kelas
+      targetMapel && targetKelas
         ? allExams.find(
             (e) =>
-              e.mapel.toLowerCase() === detectedMapel!.toLowerCase() &&
-              e.kelas.toLowerCase() === student!.kelas.toLowerCase()
+              e.mapel.trim().toLowerCase() === targetMapel &&
+              e.kelas.trim().toLowerCase() === targetKelas
           )
         : undefined;
+    const byId = detectedExamId ? allExams.find((e) => e.id === detectedExamId) : undefined;
     const byMapelOnly =
-      !byId && !byMapelAndClass && detectedMapel
-        ? allExams.find((e) => e.mapel.toLowerCase() === detectedMapel!.toLowerCase())
+      !byMapelAndClass && !byId && detectedMapel
+        ? allExams.find((e) => e.mapel.trim().toLowerCase() === targetMapel)
         : undefined;
 
-    if (byId || byMapelAndClass || byMapelOnly) {
-      gradingExam = (byId || byMapelAndClass || byMapelOnly)!;
+    if (byMapelAndClass || byId || byMapelOnly) {
+      gradingExam = (byMapelAndClass || byId || byMapelOnly)!;
     }
   }
 

@@ -449,21 +449,32 @@ export default function CameraScanner({
       setOverrideNama(cleanNama);
       setOverrideMapel(detectedMapelName);
 
-      // Sinkronkan filter kelas aktif & paket ujian jika lembar LJK memiliki identitas mapel/kelas sendiri
+      // Sinkronkan filter kelas aktif & paket ujian kelas terkait jika lembar LJK memiliki identitas mapel/kelas sendiri
       if (chosenKelas && chosenKelas !== activeKelas) {
         onChangeActiveKelas(chosenKelas);
       }
+
+      const matchedClassExam = exams.find(
+        (e) =>
+          e.mapel.trim().toLowerCase() === detectedMapelName.trim().toLowerCase() &&
+          e.kelas.trim().toLowerCase() === chosenKelas.trim().toLowerCase()
+      );
+      const effectiveExamId =
+        matchedClassExam?.id || rawResult.detectedExamId || rawResult.examId || exam.id;
+
       if (
-        rawResult.detectedExamId &&
+        effectiveExamId &&
         onSelectExamId &&
-        rawResult.detectedExamId !== exam.id &&
-        exams.some((e) => e.id === rawResult.detectedExamId)
+        effectiveExamId !== exam.id &&
+        exams.some((e) => e.id === effectiveExamId)
       ) {
-        onSelectExamId(rawResult.detectedExamId);
+        onSelectExamId(effectiveExamId);
       }
 
       return {
         ...rawResult,
+        examId: effectiveExamId,
+        detectedExamId: effectiveExamId,
         studentId: matchedInRoster?.id || rawResult.studentId,
         kelas: chosenKelas,
         presensi: cleanPresensi,

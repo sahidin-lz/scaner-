@@ -457,6 +457,7 @@ export default function App() {
   const [isCustomGuruMapel, setIsCustomGuruMapel] = useState(false);
   const [customGuruMapelText, setCustomGuruMapelText] = useState('');
   const [kelasGuru, setKelasGuru] = useState('Kelas 10');
+  const [selectedKelasList, setSelectedKelasList] = useState<string[]>(['Kelas 10']);
   const [isCustomGuruKelas, setIsCustomGuruKelas] = useState(false);
   const [customGuruKelasText, setCustomGuruKelasText] = useState('');
   const [jumlahSoal, setJumlahSoal] = useState(40);
@@ -1269,12 +1270,48 @@ export default function App() {
         }
       }
 
-      const rawKelas =
-        detectedKelas || (isCustomGuruKelas ? customGuruKelasText.trim() : kelasGuru.trim());
-      const targetKelas = (
-        rawKelas ||
-        (jenjangGuruFilter !== 'SEMUA' ? jenjangGuruFilter : uniqueClasses[0] || 'Kelas 10')
-      ).slice(0, 50);
+      // Kumpulkan seluruh kelas yang dicentang guru (bisa >1 kelas sekaligus)
+      const customTypedClasses = customGuruKelasText
+        .split(/[,;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const excelDetectedClasses = (detectedKelas || '')
+        .split(/[,;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      let rawClassList: string[] = [];
+      if (selectedKelasList.length > 1) {
+        rawClassList = [...selectedKelasList, ...customTypedClasses];
+      } else if (excelDetectedClasses.length > 0) {
+        rawClassList = [...excelDetectedClasses, ...customTypedClasses];
+      } else {
+        rawClassList = [
+          ...selectedKelasList,
+          ...customTypedClasses,
+          kelasGuru.trim(),
+        ].filter(Boolean);
+      }
+
+      const seenLower = new Set<string>();
+      const targetClasses: string[] = [];
+      for (const k of rawClassList) {
+        const cleanK = k.slice(0, 50).trim();
+        if (!cleanK) continue;
+        const low = cleanK.toLowerCase();
+        if (!seenLower.has(low)) {
+          seenLower.add(low);
+          targetClasses.push(cleanK);
+        }
+      }
+      if (targetClasses.length === 0) {
+        targetClasses.push(
+          (jenjangGuruFilter !== 'SEMUA'
+            ? jenjangGuruFilter
+            : uniqueClasses[0] || 'Kelas 10'
+          ).slice(0, 50)
+        );
+      }
 
       const cleanNamaUjian = (
         detectedNamaUjian ||
@@ -1282,24 +1319,66 @@ export default function App() {
         'Penilaian Sekolah'
       ).slice(0, 120);
       const cleanMapel = activeMapel.trim().slice(0, 100);
-      const examDocId = `ex_${cleanMapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
 
-      const newExamObj: Exam = {
-        id: examDocId,
-        namaUjian: cleanNamaUjian,
-        mapel: cleanMapel,
-        kelas: targetKelas,
-        jumlahSoal: total,
-        kapasitasLjk: DEFAULT_LJK_CAPACITY,
-        kunciJawaban: kunciMap,
-      };
+      const createdExams: Exam[] = [];
+      const createdIds = new Set<string>();
+      let touchedBundles = false;
+      const examBatch = writeBatch(db);
+
+      for (const targetKelas of targetClasses) {
+        const examDocId = `ex_${cleanMapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
+        const newExamObj: Exam = {
+          id: examDocId,
+          namaUjian: cleanNamaUjian,
+          mapel: cleanMapel,
+          kelas: targetKelas,
+          jumlahSoal: total,
+          kapasitasLjk: DEFAULT_LJK_CAPACITY,
+          kunciJawaban: kunciMap,
+        };
+        createdExams.push(newExamObj);
+        createdIds.add(examDocId);
+
+        for (const [bId, bundle] of resultBundlesRef.current.entries()) {
+          if (bundle.examId === examDocId && bundle.hasilMap) {
+            const nextHasilMap: Record<string, StoredStudentResult> = {};
+            for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
+              const recalc = recalculateResultWithManualAnswers(
+                { ...res, previewImage: '' },
+                res.detailJawaban || {},
+                newExamObj
+              );
+              const { previewImage: _omit, ...stored } = recalc;
+              void _omit;
+              nextHasilMap[pKey] = stored;
+            }
+            bundle.hasilMap = nextHasilMap;
+            pendingBundleIdsRef.current.add(bId);
+            touchedBundles = true;
+          }
+        }
+
+        examBatch.set(doc(db, 'exams', examDocId), {
+          schoolId: SCHOOL_ID,
+          ownerId: activeOwnerId,
+          namaUjian: cleanNamaUjian,
+          mapel: cleanMapel,
+          kelas: targetKelas,
+          jumlahSoal: total,
+          kapasitasLjk: DEFAULT_LJK_CAPACITY,
+          kunciJawaban: kunciMap,
+          createdAt: serverTimestamp(),
+        });
+      }
+
       setExams((prev) => {
-        const next = [newExamObj, ...prev.filter((item) => item.id !== examDocId)];
+        const next = [...createdExams, ...prev.filter((item) => !createdIds.has(item.id))];
         saveCachedExams(next);
         return next;
       });
-      setSelectedExamId(examDocId);
-      setKelasGuru(targetKelas);
+      setSelectedExamId(createdExams[0].id);
+      setKelasGuru(targetClasses[0]);
+      setSelectedKelasList(targetClasses);
       setNamaUjian(cleanNamaUjian);
       setJumlahSoal(total);
       const allKeyItems = Object.values(kunciMap);
@@ -1318,43 +1397,14 @@ export default function App() {
       });
       setKunciText(orderedKeys.join(' '));
       setIsCustomGuruKelas(false);
+      setCustomGuruKelasText('');
 
-      // Hitung ulang otomatis hasil scan yang sudah ada untuk ujian ini dengan bobot baru
-      let touchedBundles = false;
-      for (const [bId, bundle] of resultBundlesRef.current.entries()) {
-        if (bundle.examId === examDocId && bundle.hasilMap) {
-          const nextHasilMap: Record<string, StoredStudentResult> = {};
-          for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
-            const recalc = recalculateResultWithManualAnswers(
-              { ...res, previewImage: '' },
-              res.detailJawaban || {},
-              newExamObj
-            );
-            const { previewImage: _omit, ...stored } = recalc;
-            void _omit;
-            nextHasilMap[pKey] = stored;
-          }
-          bundle.hasilMap = nextHasilMap;
-          pendingBundleIdsRef.current.add(bId);
-          touchedBundles = true;
-        }
-      }
       if (touchedBundles) {
         rebuildResultsFromBundles();
         flushPendingResultBundles();
       }
 
-      setDoc(doc(db, 'exams', examDocId), {
-        schoolId: SCHOOL_ID,
-        ownerId: activeOwnerId,
-        namaUjian: cleanNamaUjian,
-        mapel: cleanMapel,
-        kelas: targetKelas,
-        jumlahSoal: total,
-        kapasitasLjk: DEFAULT_LJK_CAPACITY,
-        kunciJawaban: kunciMap,
-        createdAt: serverTimestamp(),
-      }).catch((error) => {
+      examBatch.commit().catch((error) => {
         handleFirestoreError(error, OperationType.CREATE, 'exams');
       });
 
@@ -1362,7 +1412,9 @@ export default function App() {
         allKeyItems.reduce((sum, k) => sum + (k.weight || 0), 0).toFixed(1)
       );
       showNotification(
-        `Kunci jawaban LJK ${cleanMapel} (${targetKelas} · ${total - uploadedPgkCount} MC + ${uploadedPgkCount} PGK · Total Skor ${totalMaxWeight}) tersimpan!`
+        targetClasses.length > 1
+          ? `Kunci jawaban LJK ${cleanMapel} otomatis dibuat untuk ${targetClasses.length} kelas sekaligus (${targetClasses.join(', ')}) · Total Skor ${totalMaxWeight}%!`
+          : `Kunci jawaban LJK ${cleanMapel} (${targetClasses[0]} · ${total - uploadedPgkCount} PG Biasa + ${uploadedPgkCount} PG Kompleks · Total Skor ${totalMaxWeight}%) tersimpan!`
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'exams');
@@ -1392,13 +1444,37 @@ export default function App() {
       }
     }
 
-    const rawKelas = isCustomGuruKelas ? customGuruKelasText.trim() : kelasGuru.trim();
-    const targetKelas = (
-      rawKelas ||
-      (jenjangGuruFilter !== 'SEMUA' ? jenjangGuruFilter : uniqueClasses[0] || 'Kelas 10')
-    ).slice(0, 50);
-    if (!targetKelas) {
-      showNotification('Mohon isi atau pilih Kelas terlebih dahulu.', 'warning');
+    // Kumpulkan semua kelas yang dicentang (selectedKelasList) maupun yang diketik manual
+    const customTypedList = customGuruKelasText
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const rawCandidates = isCustomGuruKelas && customTypedList.length > 0
+      ? [...selectedKelasList, ...customTypedList]
+      : [...selectedKelasList, ...customTypedList];
+
+    const seenLower = new Set<string>();
+    const targetClasses: string[] = [];
+    for (const k of rawCandidates) {
+      const cleanK = k.slice(0, 50).trim();
+      if (!cleanK) continue;
+      const low = cleanK.toLowerCase();
+      if (!seenLower.has(low)) {
+        seenLower.add(low);
+        targetClasses.push(cleanK);
+      }
+    }
+    if (targetClasses.length === 0) {
+      const fallbackKls = (
+        kelasGuru.trim() ||
+        (jenjangGuruFilter !== 'SEMUA' ? jenjangGuruFilter : uniqueClasses[0] || 'Kelas 10')
+      ).slice(0, 50);
+      if (fallbackKls) targetClasses.push(fallbackKls);
+    }
+
+    if (targetClasses.length === 0) {
+      showNotification('Mohon centang atau isi minimal 1 Kelas terlebih dahulu.', 'warning');
       return;
     }
 
@@ -1435,8 +1511,8 @@ export default function App() {
       }
     }
 
-    const safeWeightMC = Math.max(0.05, Number(bobotPG) || 3);
-    const safeWeightPGK = Math.max(0.05, Number(bobotPGK) || 8);
+    const safeWeightMC = Math.max(0.05, Number(bobotPG) || 2);
+    const safeWeightPGK = Math.max(0.05, Number(bobotPGK) || 6);
 
     for (let i = 0; i < clampedSoal; i++) {
       const isPgk = isPgkFlags[i];
@@ -1455,63 +1531,77 @@ export default function App() {
 
     const cleanNamaUjian = (namaUjian.trim() || 'Penilaian Sekolah').slice(0, 120);
     const cleanMapel = activeMapel.trim().slice(0, 100);
-    const examDocId = `ex_${cleanMapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
 
-    const newExamObj: Exam = {
-      id: examDocId,
-      namaUjian: cleanNamaUjian,
-      mapel: cleanMapel,
-      kelas: targetKelas,
-      jumlahSoal: clampedSoal,
-      kapasitasLjk: DEFAULT_LJK_CAPACITY,
-      kunciJawaban: kunciMap,
-    };
+    const createdExams: Exam[] = [];
+    const createdIds = new Set<string>();
+    let touchedBundles = false;
+    const examBatch = writeBatch(db);
+
+    for (const targetKelas of targetClasses) {
+      const examDocId = `ex_${cleanMapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
+
+      const newExamObj: Exam = {
+        id: examDocId,
+        namaUjian: cleanNamaUjian,
+        mapel: cleanMapel,
+        kelas: targetKelas,
+        jumlahSoal: clampedSoal,
+        kapasitasLjk: DEFAULT_LJK_CAPACITY,
+        kunciJawaban: kunciMap,
+      };
+      createdExams.push(newExamObj);
+      createdIds.add(examDocId);
+
+      // Hitung ulang otomatis hasil scan yang sudah ada untuk ujian ini dengan bobot baru
+      for (const [bId, bundle] of resultBundlesRef.current.entries()) {
+        if (bundle.examId === examDocId && bundle.hasilMap) {
+          const nextHasilMap: Record<string, StoredStudentResult> = {};
+          for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
+            const recalc = recalculateResultWithManualAnswers(
+              { ...res, previewImage: '' },
+              res.detailJawaban || {},
+              newExamObj
+            );
+            const { previewImage: _omit, ...stored } = recalc;
+            void _omit;
+            nextHasilMap[pKey] = stored;
+          }
+          bundle.hasilMap = nextHasilMap;
+          pendingBundleIdsRef.current.add(bId);
+          touchedBundles = true;
+        }
+      }
+
+      examBatch.set(doc(db, 'exams', examDocId), {
+        schoolId: SCHOOL_ID,
+        ownerId: activeOwnerId,
+        namaUjian: cleanNamaUjian,
+        mapel: cleanMapel,
+        kelas: targetKelas,
+        jumlahSoal: clampedSoal,
+        kapasitasLjk: DEFAULT_LJK_CAPACITY,
+        kunciJawaban: kunciMap,
+        createdAt: serverTimestamp(),
+      });
+    }
 
     setExams((prev) => {
-      const next = [newExamObj, ...prev.filter((item) => item.id !== examDocId)];
+      const next = [...createdExams, ...prev.filter((item) => !createdIds.has(item.id))];
       saveCachedExams(next);
       return next;
     });
-    setSelectedExamId(examDocId);
-    setKelasGuru(targetKelas);
+    setSelectedExamId(createdExams[0].id);
+    setKelasGuru(targetClasses[0]);
+    setSelectedKelasList(targetClasses);
     setIsCustomGuruKelas(false);
+    setCustomGuruKelasText('');
 
-    // Hitung ulang otomatis hasil scan yang sudah ada untuk ujian ini dengan bobot baru
-    let touchedBundles = false;
-    for (const [bId, bundle] of resultBundlesRef.current.entries()) {
-      if (bundle.examId === examDocId && bundle.hasilMap) {
-        const nextHasilMap: Record<string, StoredStudentResult> = {};
-        for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
-          const recalc = recalculateResultWithManualAnswers(
-            { ...res, previewImage: '' },
-            res.detailJawaban || {},
-            newExamObj
-          );
-          const { previewImage: _omit, ...stored } = recalc;
-          void _omit;
-          nextHasilMap[pKey] = stored;
-        }
-        bundle.hasilMap = nextHasilMap;
-        pendingBundleIdsRef.current.add(bId);
-        touchedBundles = true;
-      }
-    }
     if (touchedBundles) {
       rebuildResultsFromBundles();
       flushPendingResultBundles();
     }
 
-    setDoc(doc(db, 'exams', examDocId), {
-      schoolId: SCHOOL_ID,
-      ownerId: activeOwnerId,
-      namaUjian: cleanNamaUjian,
-      mapel: cleanMapel,
-      kelas: targetKelas,
-      jumlahSoal: clampedSoal,
-      kapasitasLjk: DEFAULT_LJK_CAPACITY,
-      kunciJawaban: kunciMap,
-      createdAt: serverTimestamp(),
-    }).catch((error) => {
+    examBatch.commit().catch((error) => {
       handleFirestoreError(error, OperationType.CREATE, 'exams');
     });
 
@@ -1521,8 +1611,59 @@ export default function App() {
     const pctPgk = Number((finalPgkCount * safeWeightPGK).toFixed(1));
     const totalPct = Number((pctMc + pctPgk).toFixed(1));
     showNotification(
-      `Kunci ${cleanMapel} (${targetKelas} · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%) tersimpan!`
+      targetClasses.length > 1
+        ? `Paket ujian ${cleanMapel} berhasil dibuat sekaligus untuk ${targetClasses.length} kelas (${targetClasses.join(', ')}) · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%!`
+        : `Kunci ${cleanMapel} (${targetClasses[0]} · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%) tersimpan!`
     );
+  }
+
+  async function handleCloneExamToClasses(sourceExam: Exam, targetClassList: string[]) {
+    const cleanTargets = Array.from(
+      new Set(targetClassList.map((k) => k.trim().slice(0, 50)).filter(Boolean))
+    );
+    if (cleanTargets.length === 0) return;
+
+    const createdExams: Exam[] = [];
+    const createdIds = new Set<string>();
+    const batch = writeBatch(db);
+
+    for (const targetKelas of cleanTargets) {
+      const examDocId = `ex_${sourceExam.mapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
+      const cloned: Exam = {
+        ...sourceExam,
+        id: examDocId,
+        kelas: targetKelas,
+      };
+      createdExams.push(cloned);
+      createdIds.add(examDocId);
+
+      batch.set(doc(db, 'exams', examDocId), {
+        schoolId: SCHOOL_ID,
+        ownerId: activeOwnerId,
+        namaUjian: cloned.namaUjian,
+        mapel: cloned.mapel,
+        kelas: targetKelas,
+        jumlahSoal: cloned.jumlahSoal,
+        kapasitasLjk: cloned.kapasitasLjk || DEFAULT_LJK_CAPACITY,
+        kunciJawaban: cloned.kunciJawaban,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    setExams((prev) => {
+      const next = [...createdExams, ...prev.filter((item) => !createdIds.has(item.id))];
+      saveCachedExams(next);
+      return next;
+    });
+
+    try {
+      await batch.commit();
+      showNotification(
+        `Paket ujian ${sourceExam.mapel} berhasil disalin ke ${cleanTargets.length} kelas (${cleanTargets.join(', ')})!`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, 'exams');
+    }
   }
 
   async function handleDeleteExam(id: string) {
@@ -2007,6 +2148,8 @@ export default function App() {
             onChangeCustomGuruMapelText={setCustomGuruMapelText}
             kelasGuru={kelasGuru}
             onChangeKelasGuru={setKelasGuru}
+            selectedKelasList={selectedKelasList}
+            onChangeSelectedKelasList={setSelectedKelasList}
             isCustomGuruKelas={isCustomGuruKelas}
             onToggleCustomGuruKelas={() => setIsCustomGuruKelas((p) => !p)}
             customGuruKelasText={customGuruKelasText}
@@ -2028,6 +2171,7 @@ export default function App() {
             loading={loading}
             onUploadKeyExcel={handleUploadKeyExcel}
             onSaveExamManual={handleSaveExamManual}
+            onCloneExamToClasses={handleCloneExamToClasses}
             onDeleteExam={handleDeleteExam}
             onDownloadKeyTemplate={downloadAnswerKeyTemplateExcel}
             onImportStudents={handleImportStudents}

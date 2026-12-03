@@ -16,6 +16,8 @@ import {
 import {
   generateTwoInOneLJKPdf,
   generateShadedExamLJKPdf,
+  generateExamFolderIdentityPdf,
+  ExamFolderIdentityItem,
   Student,
   Subject,
   Exam,
@@ -136,6 +138,20 @@ export default function ExamPage({
   const [printClassOverrideByExam, setPrintClassOverrideByExam] = useState<Record<string, string>>({});
   const [printMultiClassesByExam, setPrintMultiClassesByExam] = useState<Record<string, string[]>>({});
   const [autoLock100, setAutoLock100] = useState<boolean>(true);
+
+  // State Modal & Ceklis Download Identitas Semua Paket Ujian dalam PDF (untuk Map Soal)
+  const [showMapIdentityModal, setShowMapIdentityModal] = useState<boolean>(false);
+  const [checkedMapExamIds, setCheckedMapExamIds] = useState<string[]>([]);
+  const [mapModalAngkatanFilter, setMapModalAngkatanFilter] = useState<'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12'>('SEMUA');
+  const [mapIdentityLayout, setMapIdentityLayout] = useState<'half_a4' | 'full_a4'>('half_a4');
+  const [mapSchoolName, setMapSchoolName] = useState<string>(
+    'PANITIA PENILAIAN AKHIR SEMESTER / SUMATIF SEKOLAH'
+  );
+  const [mapTahunAjaran, setMapTahunAjaran] = useState<string>('TAHUN PELAJARAN 2025/2026');
+  const [mapSpareSheets, setMapSpareSheets] = useState<number>(2);
+  const [mapHariTanggal, setMapHariTanggal] = useState<string>('');
+  const [mapWaktuLabel, setMapWaktuLabel] = useState<string>('');
+  const [mapRuangLabel, setMapRuangLabel] = useState<string>('');
 
   const ANGKATAN_OPTIONS: Array<'Kelas 10' | 'Kelas 11' | 'Kelas 12'> = [
     'Kelas 10',
@@ -528,6 +544,75 @@ export default function ExamPage({
   const activeManagedExam =
     (managedExam && exams.find((e) => e.id === managedExam.id)) || managedExam;
 
+  const filteredMapModalExams = React.useMemo(() => {
+    return exams.filter((e) => {
+      if (
+        mapModalAngkatanFilter !== 'SEMUA' &&
+        detectAngkatanFromKelas(e.kelas) !== mapModalAngkatanFilter
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [exams, mapModalAngkatanFilter]);
+
+  function toggleCheckMapExamId(examId: string) {
+    setCheckedMapExamIds((prev) =>
+      prev.includes(examId) ? prev.filter((id) => id !== examId) : [...prev, examId]
+    );
+  }
+
+  function openMapIdentityModalWithDefaults() {
+    const validExisting = checkedMapExamIds.filter((id) => exams.some((e) => e.id === id));
+    if (validExisting.length === 0) {
+      const defaultIds = (visibleExams.length > 0 ? visibleExams : exams).map((e) => e.id);
+      setCheckedMapExamIds(defaultIds);
+    } else {
+      setCheckedMapExamIds(validExisting);
+    }
+    setMapModalAngkatanFilter(filterAngkatanCard);
+    setShowMapIdentityModal(true);
+  }
+
+  async function handleDownloadSelectedMapIdentitiesPdf() {
+    const selectedExams = exams.filter((e) => checkedMapExamIds.includes(e.id));
+    if (selectedExams.length === 0) {
+      showNotification(
+        'Silakan centang minimal 1 paket ujian yang ingin dibuatkan PDF Identitas Map Soal.',
+        'warning'
+      );
+      return;
+    }
+
+    const items: ExamFolderIdentityItem[] = selectedExams.map((ex) => {
+      const resolved = resolveStudentsForExamPrint(ex);
+      return {
+        exam: ex,
+        kelasLabel: resolved.targetKelasLabel,
+        students: resolved.targetStudents,
+      };
+    });
+
+    const ok = await generateExamFolderIdentityPdf({
+      items,
+      layoutMode: mapIdentityLayout,
+      schoolName: mapSchoolName,
+      tahunAjaran: mapTahunAjaran,
+      spareSheets: mapSpareSheets,
+      hariTanggal: mapHariTanggal,
+      waktuLabel: mapWaktuLabel,
+      ruangLabel: mapRuangLabel,
+      onNotify: (msg) => showNotification(msg, 'warning'),
+    });
+
+    if (ok) {
+      showNotification(
+        `PDF Identitas Map Soal untuk ${items.length} Paket Ujian berhasil diunduh!`
+      );
+      setShowMapIdentityModal(false);
+    }
+  }
+
   return (
     <div className="space-y-4">
       {/* HALAMAN AWAL: Ringkas, Fokus Hanya pada Scan & Daftar Paket Ujian */}
@@ -595,6 +680,21 @@ export default function ExamPage({
             </button>
           )}
 
+          {exams.length > 0 && (
+            <button
+              type="button"
+              onClick={openMapIdentityModalWithDefaults}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Download PDF Identitas Paket Ujian untuk ditempel di Map Soal"
+            >
+              <Printer className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Identitas Map Soal (PDF)
+                {checkedMapExamIds.length > 0 ? ` · ${checkedMapExamIds.length}` : ''}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -655,17 +755,27 @@ export default function ExamPage({
               >
                 <div className="space-y-2">
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-xs text-slate-500">
-                        <strong className="text-blue-700 font-semibold">
-                          {targetKelasLabel}
-                        </strong>
-                        <span aria-hidden="true">·</span>
-                        <span className="truncate">{ex.namaUjian}</span>
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checkedMapExamIds.includes(ex.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleCheckMapExamId(ex.id)}
+                        title="Centang paket ini untuk cetak PDF Identitas Map Soal"
+                        className="mt-1 rounded text-emerald-600 cursor-pointer shrink-0 w-4 h-4"
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                          <strong className="text-blue-700 font-semibold">
+                            {targetKelasLabel}
+                          </strong>
+                          <span aria-hidden="true">·</span>
+                          <span className="truncate">{ex.namaUjian}</span>
+                        </div>
+                        <h2 className="text-base font-bold text-slate-900 truncate mt-0.5">
+                          {ex.mapel}
+                        </h2>
                       </div>
-                      <h2 className="text-base font-bold text-slate-900 truncate mt-0.5">
-                        {ex.mapel}
-                      </h2>
                     </div>
 
                     <button
@@ -1116,6 +1226,46 @@ export default function ExamPage({
                         <p className="text-[11px] text-slate-300 leading-snug">
                           PDF LJK dengan bulatan terarsir otomatis sesuai kunci jawaban
                         </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const itemsForClasses: ExamFolderIdentityItem[] =
+                            selectedClasses.map((kls) => {
+                              const res = resolveStudentsForSingleClass(kls, false);
+                              return {
+                                exam: { ...activeManagedExam, kelas: res.targetKelasLabel },
+                                kelasLabel: res.targetKelasLabel,
+                                students: res.targetStudents,
+                              };
+                            });
+                          generateExamFolderIdentityPdf({
+                            items: itemsForClasses,
+                            layoutMode: mapIdentityLayout,
+                            schoolName: mapSchoolName,
+                            tahunAjaran: mapTahunAjaran,
+                            spareSheets: mapSpareSheets,
+                            onNotify: (msg) => showNotification(msg, 'warning'),
+                          }).then((ok) => {
+                            if (ok) {
+                              showNotification(
+                                `PDF Identitas Map Soal ${activeManagedExam.mapel} (${itemsForClasses.length} Kelas) berhasil diunduh!`
+                              );
+                            }
+                          });
+                        }}
+                        className="sm:col-span-2 p-3 bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-950 rounded-xl flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 text-xs font-bold">
+                          <Printer className="w-4 h-4 text-blue-700 shrink-0" />
+                          <span>
+                            Download Identitas Map Soal Paket Ini ({selectedClasses.length} Kelas Tercentang · PDF)
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-semibold text-blue-700 shrink-0">
+                          Unduh PDF →
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -1890,6 +2040,329 @@ export default function ExamPage({
               >
                 Simpan Paket Ujian ({effectiveSelectedKelasList.length} Kelas)
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 3: DOWNLOAD IDENTITAS SEMUA PAKET UJIAN DALAM PDF (UNTUK MAP SOAL) */}
+      {showMapIdentityModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-2xl w-full p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto shadow-xl">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <span className="text-xs font-bold text-emerald-700 block">
+                  Cetak Label &amp; Sampul Map Naskah Ujian
+                </span>
+                <h3 className="text-base font-bold text-slate-900">
+                  Download Identitas Paket Ujian untuk Map Soal (PDF)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Centang daftar paket ujian yang ingin dibuatkan lembar identitas di map soal / amplop LJK
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMapIdentityModal(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Langkah 1: Filter Angkatan & Tombol Centang Semua Paket Ujian */}
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    1. Pilih Angkatan &amp; Centang Daftar Paket Ujian ({checkedMapExamIds.length} dari {exams.length} Paket Tercentang)
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Bisa centang sebagian atau semua paket ujian sekaligus dalam 1 file PDF siap cetak
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const idsToAdd = filteredMapModalExams.map((e) => e.id);
+                      setCheckedMapExamIds((prev) =>
+                        Array.from(new Set([...prev, ...idsToAdd]))
+                      );
+                    }}
+                    className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                  >
+                    Centang Semua ({filteredMapModalExams.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const idsToRemove = new Set(filteredMapModalExams.map((e) => e.id));
+                      setCheckedMapExamIds((prev) => prev.filter((id) => !idsToRemove.has(id)));
+                    }}
+                    className="px-2.5 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-[11px] font-semibold cursor-pointer"
+                  >
+                    Hapus Centang
+                  </button>
+                </div>
+              </div>
+
+              {/* Filter Tab Angkatan (Semua, Kelas 10, Kelas 11, Kelas 12) */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {(['SEMUA', ...ANGKATAN_OPTIONS] as const).map((ang) => {
+                  const isActive = mapModalAngkatanFilter === ang;
+                  const examsInAng =
+                    ang === 'SEMUA'
+                      ? exams
+                      : exams.filter((e) => detectAngkatanFromKelas(e.kelas) === ang);
+                  const checkedInAng = examsInAng.filter((e) =>
+                    checkedMapExamIds.includes(e.id)
+                  ).length;
+
+                  return (
+                    <button
+                      key={ang}
+                      type="button"
+                      onClick={() => setMapModalAngkatanFilter(ang)}
+                      className={`py-2 px-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                        isActive
+                          ? 'bg-slate-900 border-slate-900 text-white'
+                          : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-800'
+                      }`}
+                    >
+                      <span className="font-bold block text-xs">
+                        {ang === 'SEMUA' ? 'Semua Angkatan' : ang}
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono ${
+                          isActive ? 'text-emerald-300' : 'text-slate-500'
+                        }`}
+                      >
+                        {checkedInAng}/{examsInAng.length} Paket
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Daftar Ceklis Paket Ujian */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-56 overflow-y-auto p-1.5 bg-white border border-slate-200 rounded-xl">
+                {filteredMapModalExams.length === 0 ? (
+                  <div className="sm:col-span-2 py-6 text-center text-slate-500">
+                    Tidak ada paket ujian pada angkatan ini.
+                  </div>
+                ) : (
+                  filteredMapModalExams.map((ex, idx) => {
+                    const isChecked = checkedMapExamIds.includes(ex.id);
+                    const { targetKelasLabel, targetStudents } = resolveStudentsForExamPrint(ex);
+                    return (
+                      <label
+                        key={ex.id}
+                        className={`flex items-start justify-between gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${
+                          isChecked
+                            ? 'bg-emerald-50/80 border-emerald-500 text-slate-900'
+                            : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleCheckMapExamId(ex.id)}
+                            className="mt-0.5 rounded text-emerald-600 shrink-0 w-4 h-4"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 text-[11px]">
+                              <span className="font-mono text-slate-400">
+                                #{String(idx + 1).padStart(2, '0')}
+                              </span>
+                              <strong className="text-blue-700 font-bold truncate">
+                                {targetKelasLabel}
+                              </strong>
+                            </div>
+                            <p className="font-bold text-xs text-slate-900 truncate mt-0.5">
+                              {ex.mapel}
+                            </p>
+                            <p className="text-[10px] text-slate-500 truncate">
+                              {ex.namaUjian} · {ex.jumlahSoal} Soal · {targetStudents.length} Siswa
+                            </p>
+                          </div>
+                        </div>
+
+                        <span
+                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                            isChecked
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-100 text-slate-500'
+                          }`}
+                        >
+                          {isChecked ? 'Dipilih' : 'Pilih'}
+                        </span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {/* Langkah 2: Pilihan Format Ukuran & Detail Kop Map Soal */}
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs">
+              <span className="font-bold text-slate-900 block">
+                2. Format Ukuran &amp; Informasi Kop Map Soal
+              </span>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMapIdentityLayout('half_a4')}
+                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                    mapIdentityLayout === 'half_a4'
+                      ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                      : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-800'
+                  }`}
+                >
+                  <span className="font-bold block text-xs">
+                    2 Map Soal per Halaman A4 (Setengah A4)
+                  </span>
+                  <span
+                    className={`text-[10px] block mt-0.5 ${
+                      mapIdentityLayout === 'half_a4' ? 'text-blue-100' : 'text-slate-500'
+                    }`}
+                  >
+                    Hemat kertas · Ukuran pas ditempel di depan Map Soal / Amplop LJK
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMapIdentityLayout('full_a4')}
+                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                    mapIdentityLayout === 'full_a4'
+                      ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                      : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-800'
+                  }`}
+                >
+                  <span className="font-bold block text-xs">
+                    1 Map Soal Penuh per Halaman A4 (+ Daftar Siswa)
+                  </span>
+                  <span
+                    className={`text-[10px] block mt-0.5 ${
+                      mapIdentityLayout === 'full_a4' ? 'text-blue-100' : 'text-slate-500'
+                    }`}
+                  >
+                    Lengkap dengan tabel nama siswa &amp; kotak ceklis pengumpulan LJK
+                  </span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Nama Sekolah / Kop Panitia Ujian
+                  </label>
+                  <input
+                    type="text"
+                    value={mapSchoolName}
+                    onChange={(e) => setMapSchoolName(e.target.value)}
+                    placeholder="Misal: PANITIA SUMATIF AKHIR SEMESTER SMA NEGERI 1"
+                    className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Tahun Pelajaran
+                  </label>
+                  <input
+                    type="text"
+                    value={mapTahunAjaran}
+                    onChange={(e) => setMapTahunAjaran(e.target.value)}
+                    placeholder="TAHUN PELAJARAN 2025/2026"
+                    className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Hari / Tanggal (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={mapHariTanggal}
+                    onChange={(e) => setMapHariTanggal(e.target.value)}
+                    placeholder="Kosongkan jika ditulis tangan"
+                    className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Waktu / Jam Ke (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={mapWaktuLabel}
+                    onChange={(e) => setMapWaktuLabel(e.target.value)}
+                    placeholder="Misal: 07.30 - 09.30 WIB"
+                    className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Ruang (Opsional)
+                    </label>
+                    <input
+                      type="text"
+                      value={mapRuangLabel}
+                      onChange={(e) => setMapRuangLabel(e.target.value)}
+                      placeholder="R. 01"
+                      className="w-full border border-slate-300 bg-white rounded-lg px-2 py-1.5 text-xs text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      LJK Cadangan
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={20}
+                      value={mapSpareSheets}
+                      onChange={(e) => setMapSpareSheets(Number(e.target.value))}
+                      className="w-full border border-slate-300 bg-white rounded-lg px-2 py-1.5 text-xs font-mono font-bold text-center text-slate-900"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <span className="text-xs text-slate-600">
+                Terpilih: <strong className="text-slate-900">{checkedMapExamIds.length} Paket Ujian</strong>
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowMapIdentityModal(false)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 rounded-xl cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadSelectedMapIdentitiesPdf}
+                  disabled={checkedMapExamIds.length === 0}
+                  className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileDown className="w-4 h-4 shrink-0" />
+                  <span>
+                    Download PDF Identitas Map Soal ({checkedMapExamIds.length} Paket)
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

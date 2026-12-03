@@ -871,3 +871,501 @@ export async function renderFilledLJKToCanvas(
     });
   }
 }
+
+export interface ExamFolderIdentityItem {
+  exam: Exam;
+  kelasLabel: string;
+  students: Student[];
+}
+
+/**
+ * Menggambar 1 unit Identitas Map Soal Ukuran Setengah A4 (210 x 148.5 mm)
+ * untuk ditempel di depan Map Soal / Amplop Naskah Ujian.
+ */
+async function drawSingleHalfMapSoalIdentityPdf(
+  doc: jsPDF,
+  item: ExamFolderIdentityItem,
+  offsetY: number,
+  options: {
+    schoolName: string;
+    tahunAjaran: string;
+    spareSheets: number;
+    ruangLabel?: string;
+    hariTanggal?: string;
+    waktuLabel?: string;
+    indexNumber: number;
+    totalSelected: number;
+  }
+) {
+  const { exam, kelasLabel, students } = item;
+  const cleanSchool = (options.schoolName || 'PANITIA PENILAIAN & EVALUASI SEKOLAH').trim().toUpperCase();
+  const cleanTahun = (options.tahunAjaran || 'TAHUN PELAJARAN 2025/2026').trim().toUpperCase();
+  const cleanMapel = (exam.mapel || 'MATA PELAJARAN').trim().toUpperCase();
+  const cleanKelas = (kelasLabel || exam.kelas || 'KELAS 10').trim().toUpperCase();
+  const cleanUjian = (exam.namaUjian || 'PENILAIAN SEKOLAH').trim().toUpperCase();
+
+  // Hitung rincian komposisi soal PG Biasa vs PG Kompleks
+  let mcCount = 0;
+  let pgkCount = 0;
+  for (let q = 1; q <= exam.jumlahSoal; q++) {
+    const k = exam.kunciJawaban[String(q)];
+    if (k && (k.type === 'PGK' || k.answers.length > 1)) {
+      pgkCount++;
+    } else {
+      mcCount++;
+    }
+  }
+  const jmlPeserta = students.length;
+  const cadangan = Math.max(0, options.spareSheets);
+  const totalLjk = jmlPeserta + cadangan;
+
+  const boxX = 12;
+  const boxY = 8 + offsetY;
+  const boxW = 186;
+  const boxH = 132;
+
+  // Bingkai Ganda Hitam Putih Resmi
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.75);
+  doc.rect(boxX, boxY, boxW, boxH, 'FD');
+  doc.setLineWidth(0.25);
+  doc.rect(boxX + 1.4, boxY + 1.4, boxW - 2.8, boxH - 2.8, 'D');
+
+  // 1. Header Kop Panitia Ujian
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text(fitPdfText(doc, cleanSchool, 146), boxX + 6, boxY + 8.2);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(35, 35, 35);
+  doc.text(
+    fitPdfText(doc, `IDENTITAS MAP SOAL & LEMBAR JAWABAN KOMPUTER (LJK)  •  ${cleanTahun}`, 146),
+    boxX + 6,
+    boxY + 13.0
+  );
+
+  // Badge Nomor Map di Kanan Atas Kop
+  doc.setFillColor(0, 0, 0);
+  doc.rect(boxX + boxW - 36, boxY + 4.2, 31, 10.2, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(255, 255, 255);
+  doc.text(
+    `MAP #${String(options.indexNumber).padStart(2, '0')}/${String(options.totalSelected).padStart(2, '0')}`,
+    boxX + boxW - 20.5,
+    boxY + 10.6,
+    { align: 'center' }
+  );
+  doc.setTextColor(0, 0, 0);
+
+  // Garis Pemisah Kop
+  doc.setLineWidth(0.55);
+  doc.line(boxX + 1.4, boxY + 16.5, boxX + boxW - 1.4, boxY + 16.5);
+  doc.setLineWidth(0.22);
+  doc.line(boxX + 1.4, boxY + 17.4, boxX + boxW - 1.4, boxY + 17.4);
+
+  // 2. Blok Utama: MATA PELAJARAN & KELAS / ROMBEL (Ukuran Besar agar terbaca jelas di Map Soal)
+  const heroY = boxY + 20.0;
+  const heroH = 26.5;
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.45);
+  doc.rect(boxX + 4.5, heroY, boxW - 9, heroH, 'D');
+  doc.line(boxX + 122, heroY, boxX + 122, heroY + heroH);
+
+  // Label & Nama Mata Pelajaran
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(70, 70, 70);
+  doc.text('MATA PELAJARAN / PAKET SOAL:', boxX + 7.5, heroY + 5.2);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text(fitPdfText(doc, cleanMapel, 110), boxX + 7.5, heroY + 13.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(30, 30, 30);
+  doc.text(fitPdfText(doc, `KEGIATAN: ${cleanUjian}`, 110), boxX + 7.5, heroY + 21.8);
+
+  // Label & Kelas / Rombel di Kanan Blok Utama
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(70, 70, 70);
+  doc.text('KELAS / ROMBEL:', boxX + 151.5, heroY + 5.2, { align: 'center' });
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13.2);
+  doc.setTextColor(0, 0, 0);
+  doc.text(fitPdfText(doc, cleanKelas, 55), boxX + 151.5, heroY + 14.0, { align: 'center' });
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.0);
+  doc.text(`${jmlPeserta} PESERTA`, boxX + 151.5, heroY + 21.8, { align: 'center' });
+
+  // 3. Tabel Spesifikasi Map Soal & Jadwal (x = boxX+4.5, y = boxY+49.5, w = 146mm, h = 34mm) + QR Paket di Kanan
+  const specY = boxY + 49.5;
+  const specW = 146;
+  const specRowH = 8.5;
+
+  doc.setLineWidth(0.38);
+  doc.rect(boxX + 4.5, specY, specW, specRowH * 4, 'D');
+
+  for (let r = 1; r <= 3; r++) {
+    doc.setLineWidth(0.24);
+    doc.line(boxX + 4.5, specY + specRowH * r, boxX + 4.5 + specW, specY + specRowH * r);
+  }
+  // Pemisah Kolom Tabel Spesifikasi
+  doc.line(boxX + 37.5, specY, boxX + 37.5, specY + specRowH * 4);
+  doc.line(boxX + 94.5, specY, boxX + 94.5, specY + specRowH * 4);
+  doc.line(boxX + 120.5, specY, boxX + 120.5, specY + specRowH * 4);
+
+  const drawSpecRow = (
+    rowIndex: number,
+    labelLeft: string,
+    valLeft: string,
+    labelRight: string,
+    valRight: string
+  ) => {
+    const ry = specY + rowIndex * specRowH + 5.6;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.4);
+    doc.text(labelLeft, boxX + 6.5, ry);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.0);
+    doc.text(fitPdfText(doc, valLeft, 53), boxX + 39.5, ry);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.text(labelRight, boxX + 96.5, ry);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    doc.text(fitPdfText(doc, valRight, 27), boxX + 122.5, ry);
+  };
+
+  const komposisiText =
+    pgkCount > 0
+      ? `${exam.jumlahSoal} Soal (${mcCount} PG + ${pgkCount} PGK)`
+      : `${exam.jumlahSoal} Soal Pilihan Ganda`;
+
+  drawSpecRow(
+    0,
+    'KOMPOSISI SOAL',
+    komposisiText,
+    'JML PESERTA',
+    `${jmlPeserta} Siswa`
+  );
+  drawSpecRow(
+    1,
+    'ISI LEMBAR LJK',
+    `${totalLjk} LJK (${jmlPeserta} Utama + ${cadangan} Cad)`,
+    'NASKAH SOAL',
+    `${totalLjk} Eks`
+  );
+  drawSpecRow(
+    2,
+    'HARI / TANGGAL',
+    options.hariTanggal?.trim() || '...............................................',
+    'RUANG UJIAN',
+    options.ruangLabel?.trim() || '..................'
+  );
+  drawSpecRow(
+    3,
+    'WAKTU / JAM KE',
+    options.waktuLabel?.trim() || '...............................................',
+    'KODE PAKET',
+    exam.id.slice(-6).toUpperCase()
+  );
+
+  // Kotak QR Identitas Paket Map Soal di Kanan Tabel Spesifikasi
+  const qrBoxX = boxX + 4.5 + specW + 3;
+  const qrBoxW = boxW - 9 - specW - 3; // 28 mm
+  const qrBoxH = specRowH * 4;
+  doc.setLineWidth(0.38);
+  doc.rect(qrBoxX, specY, qrBoxW, qrBoxH, 'D');
+  doc.setLineWidth(0.24);
+  doc.line(qrBoxX, specY + 5.2, qrBoxX + qrBoxW, specY + 5.2);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.2);
+  doc.text('QR MAP SOAL', qrBoxX + qrBoxW / 2, specY + 3.7, { align: 'center' });
+
+  const qrMapPayload = JSON.stringify({
+    type: 'MAP_SOAL',
+    eId: exam.id,
+    mpl: exam.mapel,
+    kls: cleanKelas,
+    ujn: exam.namaUjian,
+    jml: exam.jumlahSoal,
+    sis: jmlPeserta,
+  });
+  const qrDataUrl = await QRCode.toDataURL(qrMapPayload, {
+    errorCorrectionLevel: 'L',
+    margin: 1,
+    width: 240,
+  });
+  doc.addImage(qrDataUrl, 'PNG', qrBoxX + 2.2, specY + 6.4, qrBoxW - 4.4, qrBoxW - 4.4);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.0);
+  doc.text(`${exam.jumlahSoal} SOAL OMR`, qrBoxX + qrBoxW / 2, specY + qrBoxH - 1.8, {
+    align: 'center',
+  });
+
+  // 4. Kotak Rekap Kehadiran & Serah Terima Pengawas Ruang (y = boxY + 86.5, h = 41mm)
+  const recapY = boxY + 86.5;
+  const recapH = 41;
+  doc.setLineWidth(0.38);
+  doc.rect(boxX + 4.5, recapY, boxW - 9, recapH, 'D');
+
+  // Baris Atas Rekap Kehadiran (Hadir / Tidak Hadir / LJK Terkumpul)
+  doc.setLineWidth(0.24);
+  doc.line(boxX + 4.5, recapY + 9.5, boxX + boxW - 4.5, recapY + 9.5);
+  doc.line(boxX + 4.5, recapY + 19.0, boxX + boxW - 4.5, recapY + 19.0);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.text(
+    `PESERTA TERDAFTAR:  ${jmlPeserta} Siswa     |     HADIR:  ......... Siswa     |     TIDAK HADIR:  ......... Siswa     |     LJK KEMBALI:  ......... Lbr`,
+    boxX + 7.5,
+    recapY + 6.2
+  );
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.3);
+  doc.text(
+    'No. Presensi / Nama Siswa Tidak Hadir: ................................................................................................................................................',
+    boxX + 7.5,
+    recapY + 15.6
+  );
+
+  // Kolom Tanda Tangan Pengawas Ruang & Panitia
+  doc.line(boxX + 66, recapY + 19.0, boxX + 66, recapY + recapH);
+  doc.line(boxX + 126, recapY + 19.0, boxX + 126, recapY + recapH);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.0);
+  doc.text('PENGAWAS RUANG 1', boxX + 35, recapY + 23.5, { align: 'center' });
+  doc.text('PENGAWAS RUANG 2', boxX + 96, recapY + 23.5, { align: 'center' });
+  doc.text('PANITIA / PENERIMA LJK', boxX + 154, recapY + 23.5, { align: 'center' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.0);
+  doc.text('( ............................................ )', boxX + 35, recapY + 38.2, {
+    align: 'center',
+  });
+  doc.text('( ............................................ )', boxX + 96, recapY + 38.2, {
+    align: 'center',
+  });
+  doc.text('( ............................................ )', boxX + 154, recapY + 38.2, {
+    align: 'center',
+  });
+}
+
+/**
+ * Menggambar 1 Halaman A4 Penuh Identitas Map Soal + Daftar Ceklis Pengumpulan LJK Peserta Kelas Tersebut.
+ */
+async function drawFullPageMapSoalIdentityPdf(
+  doc: jsPDF,
+  item: ExamFolderIdentityItem,
+  options: {
+    schoolName: string;
+    tahunAjaran: string;
+    spareSheets: number;
+    ruangLabel?: string;
+    hariTanggal?: string;
+    waktuLabel?: string;
+    indexNumber: number;
+    totalSelected: number;
+  }
+) {
+  // Bagian Atas (y = 0..140mm): Gambar Identitas Map Soal Lengkap
+  await drawSingleHalfMapSoalIdentityPdf(doc, item, 0, options);
+
+  // Bagian Bawah (y = 144..287mm): Tabel Daftar Nama Peserta & Ceklis Pengumpulan LJK di Dalam Map Soal
+  const { kelasLabel, exam, students } = item;
+  const cleanKelas = (kelasLabel || exam.kelas || 'KELAS 10').trim().toUpperCase();
+  const listX = 12;
+  const listY = 144;
+  const listW = 186;
+  const listH = 143;
+
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.5);
+  doc.rect(listX, listY, listW, listH, 'D');
+
+  doc.setFillColor(0, 0, 0);
+  doc.rect(listX, listY, listW, 8.2, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(255, 255, 255);
+  doc.text(
+    `DAFTAR PESERTA & CEKLIS PENGUMPULAN LJK DI MAP SOAL  •  KELAS: ${cleanKelas} (${students.length} SISWA)`,
+    listX + listW / 2,
+    listY + 5.5,
+    { align: 'center' }
+  );
+  doc.setTextColor(0, 0, 0);
+
+  // 2 Kolom Daftar Siswa (Kiri: No 1..20, Kanan: No 21..40)
+  const colW = listW / 2;
+  const headerY = listY + 8.2;
+  const rowH = 6.2;
+  const maxRowsPerCol = 20;
+
+  doc.setLineWidth(0.35);
+  doc.line(listX + colW, headerY, listX + colW, listY + listH);
+  doc.line(listX, headerY + 6.5, listX + listW, headerY + 6.5);
+
+  [0, 1].forEach((cIdx) => {
+    const baseX = listX + cIdx * colW;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.8);
+    doc.text('NO', baseX + 4.5, headerY + 4.5, { align: 'center' });
+    doc.text('NAMA PESERTA UJIAN', baseX + 11, headerY + 4.5);
+    doc.text('CEK LJK', baseX + colW - 9, headerY + 4.5, { align: 'center' });
+
+    doc.setLineWidth(0.2);
+    doc.line(baseX + 9, headerY, baseX + 9, listY + listH);
+    doc.line(baseX + colW - 18, headerY, baseX + colW - 18, listY + listH);
+  });
+
+  for (let r = 0; r < maxRowsPerCol; r++) {
+    const ry = headerY + 6.5 + r * rowH;
+    if (r > 0) {
+      doc.setDrawColor(190, 190, 190);
+      doc.setLineWidth(0.18);
+      doc.line(listX, ry, listX + listW, ry);
+      doc.setDrawColor(0, 0, 0);
+    }
+
+    [0, 1].forEach((cIdx) => {
+      const sIdx = cIdx * maxRowsPerCol + r;
+      const baseX = listX + cIdx * colW;
+      const st = students[sIdx];
+      const numLabel = st ? st.presensi.padStart(2, '0') : String(sIdx + 1).padStart(2, '0');
+      const nameLabel = st ? st.nama.toUpperCase() : '';
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.0);
+      doc.text(numLabel, baseX + 4.5, ry + 4.3, { align: 'center' });
+
+      if (nameLabel) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.0);
+        doc.text(fitPdfText(doc, nameLabel, colW - 29), baseX + 11, ry + 4.3);
+      }
+
+      // Kotak Ceklis LJK
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.25);
+      doc.rect(baseX + colW - 10.8, ry + 1.3, 3.6, 3.6, 'D');
+    });
+  }
+}
+
+/**
+ * Menghasilkan File PDF Identitas Paket Ujian untuk Ditempel pada Map Soal / Amplop Ujian
+ * berdasarkan daftar paket ujian yang dicentang oleh guru/panitia.
+ */
+export async function generateExamFolderIdentityPdf(params: {
+  items: ExamFolderIdentityItem[];
+  layoutMode?: 'half_a4' | 'full_a4';
+  schoolName?: string;
+  tahunAjaran?: string;
+  spareSheets?: number;
+  ruangLabel?: string;
+  hariTanggal?: string;
+  waktuLabel?: string;
+  onNotify?: (msg: string) => void;
+}): Promise<boolean> {
+  const {
+    items,
+    layoutMode = 'half_a4',
+    schoolName = 'PANITIA PENILAIAN AKHIR SEMESTER / SUMATIF SEKOLAH',
+    tahunAjaran = 'TAHUN PELAJARAN 2025/2026',
+    spareSheets = 2,
+    ruangLabel = '',
+    hariTanggal = '',
+    waktuLabel = '',
+    onNotify,
+  } = params;
+
+  if (items.length === 0) {
+    if (onNotify) {
+      onNotify('Silakan centang minimal 1 paket ujian untuk membuat PDF Identitas Map Soal.');
+    }
+    return false;
+  }
+
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+
+  if (layoutMode === 'full_a4') {
+    for (let i = 0; i < items.length; i++) {
+      if (i > 0) doc.addPage();
+      await drawFullPageMapSoalIdentityPdf(doc, items[i], {
+        schoolName,
+        tahunAjaran,
+        spareSheets,
+        ruangLabel,
+        hariTanggal,
+        waktuLabel,
+        indexNumber: i + 1,
+        totalSelected: items.length,
+      });
+    }
+  } else {
+    // Mode Default Hemat Kertas: 1 Halaman A4 = 2 Identitas Map Soal (Atas & Bawah)
+    for (let i = 0; i < items.length; i += 2) {
+      if (i > 0) doc.addPage();
+
+      await drawSingleHalfMapSoalIdentityPdf(doc, items[i], 0, {
+        schoolName,
+        tahunAjaran,
+        spareSheets,
+        ruangLabel,
+        hariTanggal,
+        waktuLabel,
+        indexNumber: i + 1,
+        totalSelected: items.length,
+      });
+
+      // Garis Potong Tengah Halaman A4 (y = 148.5 mm)
+      doc.setDrawColor(80, 80, 80);
+      doc.setLineWidth(0.3);
+      doc.setLineDashPattern([2.5, 2], 0);
+      doc.line(8, HALF_H, A4_W - 8, HALF_H);
+      doc.setLineDashPattern([], 0);
+
+      doc.setFillColor(255, 255, 255);
+      doc.rect(62, HALF_H - 2.3, 86, 4.2, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.2);
+      doc.setTextColor(60, 60, 60);
+      doc.text('✂ GARIS POTONG IDENTITAS MAP SOAL (1 A4 = 2 MAP SOAL)', 105, HALF_H + 0.5, {
+        align: 'center',
+      });
+      doc.setTextColor(0, 0, 0);
+
+      if (i + 1 < items.length) {
+        await drawSingleHalfMapSoalIdentityPdf(doc, items[i + 1], HALF_H, {
+          schoolName,
+          tahunAjaran,
+          spareSheets,
+          ruangLabel,
+          hariTanggal,
+          waktuLabel,
+          indexNumber: i + 2,
+          totalSelected: items.length,
+        });
+      }
+    }
+  }
+
+  doc.save(`Identitas_Map_Soal_${items.length}_Paket_Ujian.pdf`);
+  return true;
+}
+

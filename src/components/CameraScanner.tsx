@@ -17,6 +17,7 @@ import {
   processCameraFrame,
   probeLiveFrame,
   probeLiveQrFromVideo,
+  decodeQrFromHighResSource,
   parseQrIdentityJson,
   resolveStudentFromQrPayload,
   recalculateResultWithManualAnswers,
@@ -116,6 +117,8 @@ export default function CameraScanner({
 
   // Tap-to-correct active question number in Bottom Sheet
   const [editingQuestionNo, setEditingQuestionNo] = useState<string | null>(null);
+  // Identitas otomatis terdeteksi (form edit manual disembunyikan agar 100% otomatis kecuali diklik "Ubah")
+  const [showManualIdentityEdit, setShowManualIdentityEdit] = useState<boolean>(false);
 
   // Inisialisasi Hardware BarcodeDetector API (jika didukung Chrome Android/iOS) untuk deteksi QR < 5ms
   useEffect(() => {
@@ -203,12 +206,23 @@ export default function CameraScanner({
 
   useEffect(() => {
     if (!lastResult && classStudents.length > 0 && !overrideNama) {
-      const first = classStudents[0];
-      setOverridePresensi(first.presensi.padStart(2, '0'));
-      setOverrideNama(first.nama);
-      setOverrideKelas(first.kelas);
+      const scannedPresensiSet = new Set(
+        classResults
+          .filter(
+            (r) =>
+              r.kelas.trim().toLowerCase() === targetClassForStudents.trim().toLowerCase()
+          )
+          .map((r) => r.presensi.trim().padStart(2, '0'))
+      );
+      const nextUnscanned =
+        classStudents.find(
+          (s) => !scannedPresensiSet.has(s.presensi.trim().padStart(2, '0'))
+        ) || classStudents[0];
+      setOverridePresensi(nextUnscanned.presensi.padStart(2, '0'));
+      setOverrideNama(nextUnscanned.nama);
+      setOverrideKelas(nextUnscanned.kelas);
     }
-  }, [classStudents, lastResult, overrideNama]);
+  }, [classResults, classStudents, lastResult, overrideNama, targetClassForStudents]);
 
   // Helper pencarian siswa berdasarkan kelas & nomor presensi (dengan fallback 1 rombel)
   const findStudentByClassAndPresensi = useCallback(
@@ -558,6 +572,23 @@ export default function CameraScanner({
     const startX = (vw - cropW) / 2;
     const startY = (vh - cropH) / 2;
 
+    // 1. Baca QR langsung pada resolusi asli kamera (sebelum diperkecil ke 1050x742) agar nama siswa 100% terdeteksi otomatis
+    let freshLiveQr =
+      liveQrCacheRef.current && performance.now() - liveQrCacheRef.current.timestamp < 3500
+        ? liveQrCacheRef.current.payload
+        : null;
+
+    if (!freshLiveQr) {
+      freshLiveQr = decodeQrFromHighResSource(
+        video,
+        startX,
+        startY,
+        cropW,
+        cropH,
+        qrProbeCanvasRef.current || undefined
+      );
+    }
+
     canvas.width = 1050;
     canvas.height = 742;
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
@@ -565,22 +596,58 @@ export default function CameraScanner({
 
     saveRawCanvasBackup(canvas);
 
-    // Gunakan cache Live QR jika baru saja terbaca dalam 3.5 detik terakhir agar pengenalan siswa 0ms
-    const freshLiveQr =
-      liveQrCacheRef.current && performance.now() - liveQrCacheRef.current.timestamp < 3500
-        ? liveQrCacheRef.current.payload
-        : null;
-
     const result = processCameraFrame(canvas, exam, students, sensitivity, exams, freshLiveQr);
     triggerScanFeedback();
     setEditingQuestionNo(null);
+    setShowManualIdentityEdit(false);
     setAutoSavePaused(false);
-    setLastResult(applyClassAndStudentOverride(result));
+    const applied = applyClassAndStudentOverride(result);
+    setLastResult(applied);
+
+    // Fallback asinkron via Hardware BarcodeDetector jika pada frame tadi QR belum terbaca oleh jsQR
+    if (!applied.qrRead && nativeBarcodeDetectorRef.current) {
+      nativeBarcodeDetectorRef.current
+        .detect(video)
+        .then((codes) => {
+          for (const c of codes) {
+            const parsed = parseQrIdentityJson(c.rawValue);
+            if (parsed) {
+              const resolved = resolveStudentFromQrPayload(
+                parsed,
+                students,
+                preferredDefaultKelas
+              );
+              if (resolved) {
+                setOverrideKelas(resolved.kelas);
+                setOverridePresensi(resolved.presensi.padStart(2, '0'));
+                setOverrideNama(resolved.nama);
+                if (parsed.mpl) setOverrideMapel(parsed.mpl);
+                setLastResult((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        qrRead: true,
+                        studentId: resolved.id,
+                        presensi: resolved.presensi.padStart(2, '0'),
+                        nama: resolved.nama,
+                        kelas: resolved.kelas,
+                        mapel: parsed.mpl || prev.mapel,
+                      }
+                    : prev
+                );
+              }
+              break;
+            }
+          }
+        })
+        .catch(() => {});
+    }
   }, [
     applyClassAndStudentOverride,
     cameraOn,
     exam,
     exams,
+    preferredDefaultKelas,
     saveRawCanvasBackup,
     sensitivity,
     students,
@@ -759,9 +826,25 @@ export default function CameraScanner({
             pCtx.drawImage(video, sx, sy, cropW, cropH, 0, 0, probe.width, probe.height);
             const detection = probeLiveFrame(pCtx, probe.width, probe.height);
             const inCooldown = timestamp < cooldownUntilRef.current;
-            const hasFreshLiveQr = Boolean(
+            let hasFreshLiveQr = Boolean(
               liveQrCacheRef.current && timestamp - liveQrCacheRef.current.timestamp < 2200
             );
+
+            // Jika ke-4 sudut LJK sudah terkunci tetapi QR siswa belum masuk cache, langsung pindai QR resolusi penuh saat ini juga!
+            if (detection.readyToCapture && !hasFreshLiveQr && qrProbeCanvasRef.current) {
+              const instantQr = probeLiveQrFromVideo(
+                video,
+                sx,
+                sy,
+                cropW,
+                cropH,
+                qrProbeCanvasRef.current
+              );
+              if (instantQr) {
+                updateLiveQrIdentity(instantQr);
+                hasFreshLiveQr = true;
+              }
+            }
 
             if (detection.readyToCapture && !inCooldown) {
               consecutiveReady += 1;
@@ -791,8 +874,9 @@ export default function CameraScanner({
                 : nextCornerState
             );
 
-            // Jika QR siswa sudah dikenali, kunci & jepret instan pada frame pertama (consecutiveReady >= 1)!
-            const requiredFrames = hasFreshLiveQr ? 1 : 2;
+            // Jepret instan pada frame ke-1 begitu QR nama siswa + 4 sudut terkunci!
+            // Jika kamera masih autofokus mencari QR, beri waktu hingga 6 frame (~500ms) agar nama siswa otomatis terbaca dulu.
+            const requiredFrames = hasFreshLiveQr ? 1 : 6;
             if (autoCaptureEnabled && !inCooldown && consecutiveReady >= requiredFrames) {
               consecutiveReady = 0;
               handleCapture();
@@ -820,6 +904,33 @@ export default function CameraScanner({
       img.onerror = () => reject();
       img.src = imgUrl;
     });
+
+    // 1. Deteksi QR Identitas Siswa pada resolusi foto asli (sebelum downscale) via BarcodeDetector & High-Res Crop
+    let nativePhotoQr: QrIdentityPayload | null = null;
+    if (nativeBarcodeDetectorRef.current) {
+      try {
+        const codes = await nativeBarcodeDetectorRef.current.detect(img);
+        for (const c of codes) {
+          const parsed = parseQrIdentityJson(c.rawValue);
+          if (parsed) {
+            nativePhotoQr = parsed;
+            break;
+          }
+        }
+      } catch {
+        // Lanjut ke High-Res jsQR
+      }
+    }
+    if (!nativePhotoQr) {
+      nativePhotoQr = decodeQrFromHighResSource(
+        img,
+        0,
+        0,
+        img.width,
+        img.height,
+        qrProbeCanvasRef.current || undefined
+      );
+    }
 
     const orientations: Array<0 | 90 | 270> =
       img.height > img.width ? [0, 90, 270] : [0, 90];
@@ -867,7 +978,14 @@ export default function CameraScanner({
       rawCopy.height = 742;
       rawCopy.getContext('2d')?.drawImage(testCanvas, 0, 0);
 
-      const candidate = processCameraFrame(testCanvas, exam, students, sensitivity, exams);
+      const candidate = processCameraFrame(
+        testCanvas,
+        exam,
+        students,
+        sensitivity,
+        exams,
+        nativePhotoQr
+      );
       const answeredCount = candidate.benar + candidate.salah;
       const qrBonus = candidate.qrRead ? 600 : 0;
       const anchorBonus = candidate.anchorsDetected ? 350 : 0;
@@ -891,6 +1009,7 @@ export default function CameraScanner({
       }
       triggerScanFeedback();
       setEditingQuestionNo(null);
+      setShowManualIdentityEdit(false);
       setAutoSavePaused(false);
       setLastResult(applyClassAndStudentOverride(bestResult));
     }
@@ -1269,131 +1388,166 @@ export default function CameraScanner({
 
             {/* Body Scrollable: Verifikasi Identitas + Sensitivitas + Foto LJK + Ketuk Nomor */}
             <div className="p-3.5 sm:p-4 overflow-y-auto space-y-3 flex-1">
-              {/* Baris Cek & Koreksi Identitas Siswa (Otomatis Terisi dari QR / Daftar Siswa Kelas) */}
-              <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="font-bold text-slate-800">
-                    Identitas Lembar Jawaban (Verifikasi Guru)
-                  </span>
-                  {lastResult.qrRead ? (
-                    <span className="text-emerald-700 font-bold">
-                      ✓ Siswa Dikenali Otomatis dari QR
-                    </span>
-                  ) : (
-                    <span className="text-slate-500">
-                      Pilih Cepat Siswa atau No. Presensi
-                    </span>
-                  )}
+              {/* Kartu Identitas Siswa Terdeteksi Otomatis (Tanpa Perlu Input Manual) */}
+              <div className="p-3 bg-emerald-50/80 border border-emerald-200 rounded-xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="px-2 py-0.5 bg-emerald-600 text-white rounded-md text-[10px] font-bold inline-flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        {lastResult.qrRead
+                          ? 'Nama Siswa Terdeteksi Otomatis (QR LJK)'
+                          : 'Nama Siswa Terhubung Otomatis (Daftar Kelas)'}
+                      </span>
+                      <span className="text-[11px] font-bold text-emerald-950 font-mono">
+                        No. {overridePresensi} · {overrideKelas}
+                      </span>
+                    </div>
+                    <p className="text-sm sm:text-base font-bold text-slate-900 truncate mt-1">
+                      {overrideNama || lastResult.nama}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setAutoSaveEnabled((prev) => !prev)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                        autoSaveEnabled
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                      }`}
+                      title="Simpan otomatis tanpa tekan tombol"
+                    >
+                      {autoSaveEnabled ? 'Auto-Simpan: ON' : 'Auto-Simpan: OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutoSavePaused(true);
+                        setShowManualIdentityEdit((prev) => !prev);
+                      }}
+                      className="px-2.5 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
+                    >
+                      {showManualIdentityEdit ? 'Tutup Edit' : 'Ganti Siswa'}
+                    </button>
+                  </div>
                 </div>
 
-                {classStudents.length > 0 && (
-                  <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
-                      Pilih Cepat Siswa Terdaftar ({classStudents.length} Siswa)
-                    </label>
-                    <select
-                      value={`${overrideKelas}::${overridePresensi.trim().padStart(2, '0')}`}
-                      onFocus={() => setAutoSavePaused(true)}
-                      onChange={(e) => {
-                        setAutoSavePaused(true);
-                        const [selKelas, selPrs] = e.target.value.split('::');
-                        if (!selPrs) return;
-                        const found = findStudentByClassAndPresensi(
-                          selKelas || overrideKelas,
-                          selPrs
-                        );
-                        if (found) {
-                          setOverrideKelas(found.kelas);
-                          setOverridePresensi(found.presensi.padStart(2, '0'));
-                          setOverrideNama(found.nama);
-                        }
-                      }}
-                      className="w-full border border-blue-300 bg-white rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-900 cursor-pointer"
-                    >
-                      {classStudents.map((st) => {
-                        const paddedPrs = st.presensi.padStart(2, '0');
-                        return (
-                          <option key={st.id} value={`${st.kelas}::${paddedPrs}`}>
-                            No.{paddedPrs} — {st.nama} ({st.kelas})
-                          </option>
-                        );
-                      })}
-                    </select>
+                {/* Form Ganti Siswa Hanya Muncul Jika Guru Menekan Tombol "Ganti Siswa" */}
+                {showManualIdentityEdit && (
+                  <div className="pt-2.5 border-t border-emerald-200/80 space-y-2">
+                    {classStudents.length > 0 && (
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-700 mb-0.5">
+                          Pilih dari Daftar Siswa ({classStudents.length} Siswa)
+                        </label>
+                        <select
+                          value={`${overrideKelas}::${overridePresensi.trim().padStart(2, '0')}`}
+                          onFocus={() => setAutoSavePaused(true)}
+                          onChange={(e) => {
+                            setAutoSavePaused(true);
+                            const [selKelas, selPrs] = e.target.value.split('::');
+                            if (!selPrs) return;
+                            const found = findStudentByClassAndPresensi(
+                              selKelas || overrideKelas,
+                              selPrs
+                            );
+                            if (found) {
+                              setOverrideKelas(found.kelas);
+                              setOverridePresensi(found.presensi.padStart(2, '0'));
+                              setOverrideNama(found.nama);
+                              setShowManualIdentityEdit(false);
+                            }
+                          }}
+                          className="w-full border border-blue-300 bg-white rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-900 cursor-pointer"
+                        >
+                          {classStudents.map((st) => {
+                            const paddedPrs = st.presensi.padStart(2, '0');
+                            return (
+                              <option key={st.id} value={`${st.kelas}::${paddedPrs}`}>
+                                No.{paddedPrs} — {st.nama} ({st.kelas})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-12 gap-2 text-xs">
+                      <div className="col-span-4">
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
+                          Kelas
+                        </label>
+                        <input
+                          type="text"
+                          list="scanner-kelas-list"
+                          value={overrideKelas}
+                          onFocus={() => setAutoSavePaused(true)}
+                          onChange={(e) => {
+                            setAutoSavePaused(true);
+                            const nextKls = e.target.value;
+                            setOverrideKelas(nextKls);
+                            const matched = findStudentByClassAndPresensi(
+                              nextKls,
+                              overridePresensi
+                            );
+                            if (matched) {
+                              setOverrideNama(matched.nama);
+                            }
+                          }}
+                          className="w-full border border-slate-300 bg-white rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-900"
+                        />
+                        <datalist id="scanner-kelas-list">
+                          {mergedClassOptions.map((kls) => (
+                            <option key={kls} value={kls} />
+                          ))}
+                        </datalist>
+                      </div>
+
+                      <div className="col-span-3">
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
+                          Presensi
+                        </label>
+                        <input
+                          type="text"
+                          value={overridePresensi}
+                          onFocus={() => setAutoSavePaused(true)}
+                          onChange={(e) => {
+                            setAutoSavePaused(true);
+                            const rawVal = e.target.value;
+                            setOverridePresensi(rawVal);
+                            const matched = findStudentByClassAndPresensi(
+                              overrideKelas,
+                              rawVal
+                            );
+                            if (matched) {
+                              setOverrideNama(matched.nama);
+                              setOverrideKelas(matched.kelas);
+                            }
+                          }}
+                          className="w-full border border-slate-300 bg-white rounded-lg px-2 py-1.5 text-xs font-mono tabular-nums font-bold text-slate-900"
+                        />
+                      </div>
+
+                      <div className="col-span-5">
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
+                          Nama Siswa
+                        </label>
+                        <input
+                          type="text"
+                          value={overrideNama}
+                          onFocus={() => setAutoSavePaused(true)}
+                          onChange={(e) => {
+                            setAutoSavePaused(true);
+                            setOverrideNama(e.target.value);
+                          }}
+                          className="w-full border border-slate-300 bg-white rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-900"
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
-
-                <div className="grid grid-cols-12 gap-2 text-xs">
-                  <div className="col-span-4">
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
-                      Kelas
-                    </label>
-                    <input
-                      type="text"
-                      list="scanner-kelas-list"
-                      value={overrideKelas}
-                      onFocus={() => setAutoSavePaused(true)}
-                      onChange={(e) => {
-                        setAutoSavePaused(true);
-                        const nextKls = e.target.value;
-                        setOverrideKelas(nextKls);
-                        const matched = findStudentByClassAndPresensi(
-                          nextKls,
-                          overridePresensi
-                        );
-                        if (matched) {
-                          setOverrideNama(matched.nama);
-                        }
-                      }}
-                      className="w-full border border-slate-300 bg-white rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-900"
-                    />
-                    <datalist id="scanner-kelas-list">
-                      {mergedClassOptions.map((kls) => (
-                        <option key={kls} value={kls} />
-                      ))}
-                    </datalist>
-                  </div>
-
-                  <div className="col-span-3">
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
-                      Presensi
-                    </label>
-                    <input
-                      type="text"
-                      value={overridePresensi}
-                      onFocus={() => setAutoSavePaused(true)}
-                      onChange={(e) => {
-                        setAutoSavePaused(true);
-                        const rawVal = e.target.value;
-                        setOverridePresensi(rawVal);
-                        const matched = findStudentByClassAndPresensi(
-                          overrideKelas,
-                          rawVal
-                        );
-                        if (matched) {
-                          setOverrideNama(matched.nama);
-                          setOverrideKelas(matched.kelas);
-                        }
-                      }}
-                      className="w-full border border-slate-300 bg-white rounded-lg px-2 py-1.5 text-xs font-mono tabular-nums font-bold text-slate-900"
-                    />
-                  </div>
-
-                  <div className="col-span-5">
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
-                      Nama Siswa
-                    </label>
-                    <input
-                      type="text"
-                      value={overrideNama}
-                      onFocus={() => setAutoSavePaused(true)}
-                      onChange={(e) => {
-                        setAutoSavePaused(true);
-                        setOverrideNama(e.target.value);
-                      }}
-                      className="w-full border border-slate-300 bg-white rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-900"
-                    />
-                  </div>
-                </div>
               </div>
 
               {/* Pengatur Sensitivitas Baca Jawaban Langsung pada Gambar Ini */}

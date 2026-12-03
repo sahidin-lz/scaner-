@@ -122,6 +122,32 @@ export default function MasterDataPage({
   onDownloadStudentTemplate,
 }: Props) {
   const [masterSubTab, setMasterSubTab] = useState<'siswa' | 'pas' | 'mapel'>('siswa');
+  const [filterAngkatanSiswa, setFilterAngkatanSiswa] = useState<'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12'>('SEMUA');
+
+  const ANGKATAN_OPTIONS: Array<'Kelas 10' | 'Kelas 11' | 'Kelas 12'> = [
+    'Kelas 10',
+    'Kelas 11',
+    'Kelas 12',
+  ];
+
+  function detectAngkatanFromKelas(kls: string): 'Kelas 10' | 'Kelas 11' | 'Kelas 12' {
+    const upper = (kls || '').toUpperCase();
+    if (/\b(12|XII)\b/.test(upper)) return 'Kelas 12';
+    if (/\b(11|XI)\b/.test(upper)) return 'Kelas 11';
+    return 'Kelas 10';
+  }
+
+  const classesInSelectedAngkatan = React.useMemo(() => {
+    if (filterAngkatanSiswa === 'SEMUA') return [];
+    return uniqueClasses.filter((kls) => detectAngkatanFromKelas(kls) === filterAngkatanSiswa);
+  }, [uniqueClasses, filterAngkatanSiswa]);
+
+  const displayedStudents = React.useMemo(() => {
+    if (filterAngkatanSiswa === 'SEMUA') return filteredStudents;
+    return filteredStudents.filter(
+      (s) => detectAngkatanFromKelas(s.kelas) === filterAngkatanSiswa
+    );
+  }, [filteredStudents, filterAngkatanSiswa]);
 
   return (
     <div className="space-y-4">
@@ -365,26 +391,54 @@ export default function MasterDataPage({
             <div>
               <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <Users className="w-4 h-4 text-blue-600 shrink-0" />
-                <span>Database Induk Siswa ({filteredStudents.length} Siswa)</span>
+                <span>Database Induk Siswa ({displayedStudents.length} Siswa)</span>
               </h3>
               <p className="text-xs text-slate-500">
-                Terdaftar pada {uniqueClasses.length || 0} rombel kelas · Siap cetak ke LJK PDF
+                Pilih angkatan terlebih dahulu untuk menampilkan daftar rombel kelas
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {/* 1. Pilih Angkatan Dulu */}
               <select
-                value={filterKelasSiswa}
-                onChange={(e) => onChangeFilterKelasSiswa(e.target.value)}
+                value={filterAngkatanSiswa}
+                onChange={(e) => {
+                  const val = e.target.value as 'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12';
+                  setFilterAngkatanSiswa(val);
+                  onChangeFilterKelasSiswa('SEMUA');
+                }}
                 className="border border-slate-300 bg-white px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-800"
               >
-                <option value="SEMUA">Semua Kelas ({students.length})</option>
-                {uniqueClasses.map((kls) => (
-                  <option key={kls} value={kls}>
-                    {kls} ({students.filter((s) => s.kelas === kls).length})
-                  </option>
-                ))}
+                <option value="SEMUA">Semua Angkatan ({students.length} Siswa)</option>
+                {ANGKATAN_OPTIONS.map((ang) => {
+                  const countInAng = students.filter(
+                    (s) => detectAngkatanFromKelas(s.kelas) === ang
+                  ).length;
+                  return (
+                    <option key={ang} value={ang}>
+                      Angkatan {ang} ({countInAng})
+                    </option>
+                  );
+                })}
               </select>
+
+              {/* 2. Baru Muncul Pilihan Rombel/Kelas pada Angkatan Tersebut */}
+              {filterAngkatanSiswa !== 'SEMUA' && (
+                <select
+                  value={filterKelasSiswa}
+                  onChange={(e) => onChangeFilterKelasSiswa(e.target.value)}
+                  className="border border-blue-400 bg-blue-50/60 px-2.5 py-1.5 rounded-lg text-xs font-bold text-blue-950"
+                >
+                  <option value="SEMUA">
+                    Semua Kelas {filterAngkatanSiswa} ({classesInSelectedAngkatan.length} Rombel)
+                  </option>
+                  {classesInSelectedAngkatan.map((kls) => (
+                    <option key={kls} value={kls}>
+                      {kls} ({students.filter((s) => s.kelas === kls).length})
+                    </option>
+                  ))}
+                </select>
+              )}
 
               {filterKelasSiswa !== 'SEMUA' && onDeleteClassStudents && (
                 <button
@@ -410,7 +464,7 @@ export default function MasterDataPage({
             </div>
           </div>
 
-          {filteredStudents.length === 0 ? (
+          {displayedStudents.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center py-10 text-center border border-dashed border-slate-200 rounded-xl space-y-1.5">
               <AlertTriangle className="w-5 h-5 text-amber-500 mx-auto" />
               <p className="text-sm font-semibold text-slate-700">
@@ -432,7 +486,7 @@ export default function MasterDataPage({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredStudents.map((s) => (
+                  {displayedStudents.map((s) => (
                     <tr key={s.id} className="hover:bg-slate-50/80">
                       <td className="py-2.5 px-3 font-mono tabular-nums font-semibold text-slate-800">
                         {s.presensi}

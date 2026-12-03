@@ -81,6 +81,25 @@ export default function RecapPage({
   showNotification,
 }: Props) {
   const [rekapSubTab, setRekapSubTab] = useState<'siswa' | 'kelas' | 'analisis'>('siswa');
+  const [filterAngkatanRekap, setFilterAngkatanRekap] = useState<'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12'>('SEMUA');
+
+  const ANGKATAN_OPTIONS: Array<'Kelas 10' | 'Kelas 11' | 'Kelas 12'> = [
+    'Kelas 10',
+    'Kelas 11',
+    'Kelas 12',
+  ];
+
+  function detectAngkatanFromKelas(kls: string): 'Kelas 10' | 'Kelas 11' | 'Kelas 12' {
+    const upper = (kls || '').toUpperCase();
+    if (/\b(12|XII)\b/.test(upper)) return 'Kelas 12';
+    if (/\b(11|XI)\b/.test(upper)) return 'Kelas 11';
+    return 'Kelas 10';
+  }
+
+  const classesInSelectedAngkatan = React.useMemo(() => {
+    if (filterAngkatanRekap === 'SEMUA') return [];
+    return allClassOptions.filter((kls) => detectAngkatanFromKelas(kls) === filterAngkatanRekap);
+  }, [allClassOptions, filterAngkatanRekap]);
 
   // Kelompokkan hasil nilai LJK berdasarkan kombinasi Mata Pelajaran & Kelas agar tidak keluar bercampur semua
   const groupedByMapelAndKelas = React.useMemo(() => {
@@ -109,6 +128,12 @@ export default function RecapPage({
         selectedExam;
       const mpl = (r.mapel || matchedEx?.mapel || 'Mata Pelajaran').trim();
       const kls = (r.kelas || matchedEx?.kelas || 'Kelas 10').trim();
+      if (
+        filterAngkatanRekap !== 'SEMUA' &&
+        detectAngkatanFromKelas(kls) !== filterAngkatanRekap
+      ) {
+        return;
+      }
       const groupKey = `${mpl.toLowerCase()}::${kls.toLowerCase()}`;
 
       const existing = map.get(groupKey);
@@ -159,7 +184,7 @@ export default function RecapPage({
       const mCmp = a.mapel.localeCompare(b.mapel);
       return mCmp !== 0 ? mCmp : a.kelas.localeCompare(b.kelas);
     });
-  }, [exams, filteredResults, selectedExam]);
+  }, [exams, filteredResults, selectedExam, filterAngkatanRekap]);
 
   const [selectedGroupKey, setSelectedGroupKey] = useState<string>('ALL_GROUPS');
 
@@ -345,27 +370,30 @@ export default function RecapPage({
           </div>
         </div>
 
-        {/* Baris 2: Grid Filter 3 Kolom (Pilih Kelas, Pilih Mapel, Cari Siswa) */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        {/* Baris 2: Grid Filter (1. Pilih Angkatan Dulu -> 2. Baru Muncul Kelasnya, 3. Pilih Mapel, 4. Cari Siswa) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           <div>
             <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-              Filter Kelas / Rombel
+              1. Pilih Angkatan Kelas
             </label>
             <select
-              value={filterKelasRekap}
+              value={filterAngkatanRekap}
               onChange={(e) => {
-                onChangeFilterKelasRekap(e.target.value);
+                const val = e.target.value as 'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12';
+                setFilterAngkatanRekap(val);
+                onChangeFilterKelasRekap('SEMUA');
                 setSelectedGroupKey('ALL_GROUPS');
               }}
               className="w-full border border-slate-300 bg-white px-3 py-2 rounded-xl text-xs font-semibold text-slate-800"
             >
-              <option value="SEMUA">Semua Kelas ({results.length} LJK)</option>
-              {allClassOptions.map((kls) => {
-                const count =
-                  classSummaryBreakdown.find((c) => c.kelas === kls)?.count || 0;
+              <option value="SEMUA">Semua Angkatan ({results.length} LJK)</option>
+              {ANGKATAN_OPTIONS.map((ang) => {
+                const countInAng = results.filter(
+                  (r) => detectAngkatanFromKelas(r.kelas) === ang
+                ).length;
                 return (
-                  <option key={kls} value={kls}>
-                    {kls} ({count} Siswa)
+                  <option key={ang} value={ang}>
+                    Angkatan {ang} ({countInAng} Siswa)
                   </option>
                 );
               })}
@@ -374,7 +402,41 @@ export default function RecapPage({
 
           <div>
             <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-              Filter Mata Pelajaran
+              2. Pilih Rombel / Kelas {filterAngkatanRekap !== 'SEMUA' ? `(${filterAngkatanRekap})` : ''}
+            </label>
+            <select
+              value={filterKelasRekap}
+              disabled={filterAngkatanRekap === 'SEMUA'}
+              onChange={(e) => {
+                onChangeFilterKelasRekap(e.target.value);
+                setSelectedGroupKey('ALL_GROUPS');
+              }}
+              className="w-full border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-500 px-3 py-2 rounded-xl text-xs font-semibold text-slate-800"
+            >
+              {filterAngkatanRekap === 'SEMUA' ? (
+                <option value="SEMUA">Pilih Angkatan Dulu di Sebelah Kiri</option>
+              ) : (
+                <>
+                  <option value="SEMUA">
+                    Semua Kelas {filterAngkatanRekap} ({classesInSelectedAngkatan.length} Rombel)
+                  </option>
+                  {classesInSelectedAngkatan.map((kls) => {
+                    const count =
+                      classSummaryBreakdown.find((c) => c.kelas === kls)?.count || 0;
+                    return (
+                      <option key={kls} value={kls}>
+                        {kls} ({count} Siswa)
+                      </option>
+                    );
+                  })}
+                </>
+              )}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+              3. Filter Mata Pelajaran
             </label>
             <select
               value={filterMapelRekap}
@@ -385,17 +447,23 @@ export default function RecapPage({
               className="w-full border border-slate-300 bg-white px-3 py-2 rounded-xl text-xs font-semibold text-slate-800 truncate"
             >
               <option value="SEMUA">Semua Mata Pelajaran ({results.length})</option>
-              {exams.map((ex) => (
-                <option key={ex.id} value={ex.id}>
-                  {ex.mapel} — {ex.kelas} ({ex.jumlahSoal} Soal)
-                </option>
-              ))}
+              {exams
+                .filter(
+                  (ex) =>
+                    filterAngkatanRekap === 'SEMUA' ||
+                    detectAngkatanFromKelas(ex.kelas) === filterAngkatanRekap
+                )
+                .map((ex) => (
+                  <option key={ex.id} value={ex.id}>
+                    {ex.mapel} — {ex.kelas} ({ex.jumlahSoal} Soal)
+                  </option>
+                ))}
             </select>
           </div>
 
           <div>
             <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-              Cari Siswa / Presensi
+              4. Cari Siswa / Presensi
             </label>
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />

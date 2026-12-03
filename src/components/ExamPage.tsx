@@ -129,10 +129,26 @@ export default function ExamPage({
   const [managedExam, setManagedExam] = useState<Exam | null>(null);
   const [manageTab, setManageTab] = useState<'cetak' | 'kunci'>('cetak');
 
+  const [filterAngkatanCard, setFilterAngkatanCard] = useState<'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12'>('SEMUA');
   const [filterKelasCard, setFilterKelasCard] = useState<string>('SEMUA');
+  const [selectedFormAngkatan, setSelectedFormAngkatan] = useState<'Kelas 10' | 'Kelas 11' | 'Kelas 12' | ''>('Kelas 10');
+  const [selectedPrintAngkatan, setSelectedPrintAngkatan] = useState<'Kelas 10' | 'Kelas 11' | 'Kelas 12'>('Kelas 10');
   const [printClassOverrideByExam, setPrintClassOverrideByExam] = useState<Record<string, string>>({});
   const [printMultiClassesByExam, setPrintMultiClassesByExam] = useState<Record<string, string[]>>({});
   const [autoLock100, setAutoLock100] = useState<boolean>(true);
+
+  const ANGKATAN_OPTIONS: Array<'Kelas 10' | 'Kelas 11' | 'Kelas 12'> = [
+    'Kelas 10',
+    'Kelas 11',
+    'Kelas 12',
+  ];
+
+  function detectAngkatanFromKelas(kls: string): 'Kelas 10' | 'Kelas 11' | 'Kelas 12' {
+    const upper = (kls || '').toUpperCase();
+    if (/\b(12|XII)\b/.test(upper)) return 'Kelas 12';
+    if (/\b(11|XI)\b/.test(upper)) return 'Kelas 11';
+    return 'Kelas 10';
+  }
 
   const registeredStudentClasses = React.useMemo(() => {
     return Array.from(new Set(students.map((s) => s.kelas.trim()).filter(Boolean))).sort();
@@ -148,6 +164,29 @@ export default function ExamPage({
     );
   }, [allClassOptions, registeredStudentClasses, selectedKelasList]);
 
+  const classesByAngkatan = React.useMemo(() => {
+    const grouped: Record<'Kelas 10' | 'Kelas 11' | 'Kelas 12', string[]> = {
+      'Kelas 10': [],
+      'Kelas 11': [],
+      'Kelas 12': [],
+    };
+    selectableClassOptions.forEach((kls) => {
+      const ang = detectAngkatanFromKelas(kls);
+      if (!grouped[ang].includes(kls)) {
+        grouped[ang].push(kls);
+      }
+    });
+    if (grouped['Kelas 10'].length === 0) grouped['Kelas 10'].push('Kelas 10');
+    if (grouped['Kelas 11'].length === 0) grouped['Kelas 11'].push('Kelas 11');
+    if (grouped['Kelas 12'].length === 0) grouped['Kelas 12'].push('Kelas 12');
+    return grouped;
+  }, [selectableClassOptions]);
+
+  const classesForActiveFormAngkatan = React.useMemo(() => {
+    if (!selectedFormAngkatan) return [];
+    return classesByAngkatan[selectedFormAngkatan] || [];
+  }, [classesByAngkatan, selectedFormAngkatan]);
+
   const effectiveSelectedKelasList = React.useMemo(() => {
     const customParsed = isCustomGuruKelas
       ? customGuruKelasText
@@ -159,6 +198,23 @@ export default function ExamPage({
     if (combined.length > 0) return combined;
     return [kelasGuru || selectableClassOptions[0] || 'Kelas 10'];
   }, [selectedKelasList, isCustomGuruKelas, customGuruKelasText, kelasGuru, selectableClassOptions]);
+
+  function handleSelectFormAngkatan(ang: 'Kelas 10' | 'Kelas 11' | 'Kelas 12') {
+    setSelectedFormAngkatan(ang);
+    onChangeJenjangGuruFilter(ang);
+    const listInAngkatan = classesByAngkatan[ang] || [ang];
+    const alreadyCheckedInAngkatan = selectedKelasList.filter(
+      (c) => detectAngkatanFromKelas(c) === ang
+    );
+    const nextSelected =
+      alreadyCheckedInAngkatan.length > 0
+        ? alreadyCheckedInAngkatan
+        : [listInAngkatan[0] || ang];
+    onChangeSelectedKelasList(nextSelected);
+    if (nextSelected[0]) {
+      onChangeKelasGuru(nextSelected[0]);
+    }
+  }
 
   function toggleKelasCheckbox(kls: string) {
     const exists = selectedKelasList.includes(kls);
@@ -176,9 +232,8 @@ export default function ExamPage({
     if (next[0]) {
       onChangeKelasGuru(next[0]);
       const sample = kls || next[0];
-      if (sample.includes('10')) onChangeJenjangGuruFilter('Kelas 10');
-      else if (sample.includes('11')) onChangeJenjangGuruFilter('Kelas 11');
-      else if (sample.includes('12')) onChangeJenjangGuruFilter('Kelas 12');
+      const ang = detectAngkatanFromKelas(sample);
+      onChangeJenjangGuruFilter(ang);
     }
   }
 
@@ -188,6 +243,9 @@ export default function ExamPage({
       .map((c) => c.trim())
       .filter(Boolean);
     if (parsed.length === 0) return;
+    const detectedAng = detectAngkatanFromKelas(parsed[0]);
+    setSelectedFormAngkatan(detectedAng);
+    onChangeJenjangGuruFilter(detectedAng);
     const next = Array.from(new Set([...selectedKelasList, ...parsed]));
     onChangeSelectedKelasList(next);
     onChangeKelasGuru(parsed[0]);
@@ -197,10 +255,22 @@ export default function ExamPage({
     }
   }
 
-  const visibleExams =
-    filterKelasCard === 'SEMUA'
-      ? exams
-      : exams.filter((e) => e.kelas === filterKelasCard);
+  const cardClassesForSelectedAngkatan = React.useMemo(() => {
+    if (filterAngkatanCard === 'SEMUA') return [];
+    return allClassOptions.filter((kls) => detectAngkatanFromKelas(kls) === filterAngkatanCard);
+  }, [allClassOptions, filterAngkatanCard]);
+
+  const visibleExams = React.useMemo(() => {
+    return exams.filter((e) => {
+      if (filterAngkatanCard !== 'SEMUA' && detectAngkatanFromKelas(e.kelas) !== filterAngkatanCard) {
+        return false;
+      }
+      if (filterKelasCard !== 'SEMUA' && e.kelas !== filterKelasCard) {
+        return false;
+      }
+      return true;
+    });
+  }, [exams, filterAngkatanCard, filterKelasCard]);
 
   function resolveStudentsForSingleClass(requestedKelasRaw: string, allowGradeFallback = false): {
     targetKelasLabel: string;
@@ -294,6 +364,9 @@ export default function ExamPage({
 
   function openEditExamModal(ex: Exam) {
     onSelectExamId(ex.id);
+    const detectedAng = detectAngkatanFromKelas(ex.kelas);
+    setSelectedFormAngkatan(detectedAng);
+    onChangeJenjangGuruFilter(detectedAng);
     onChangeKelasGuru(ex.kelas);
     onChangeSelectedKelasList([ex.kelas]);
     onChangeMapelGuru(ex.mapel);
@@ -446,6 +519,7 @@ export default function ExamPage({
 
   function openManageExamModal(ex: Exam, initialTab: 'cetak' | 'kunci' = 'cetak') {
     onSelectExamId(ex.id);
+    setSelectedPrintAngkatan(detectAngkatanFromKelas(ex.kelas));
     setManagedExam(ex);
     setManageTab(initialTab);
   }
@@ -463,19 +537,43 @@ export default function ExamPage({
             Daftar Paket Ujian ({visibleExams.length})
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Pilih paket ujian untuk langsung memindai LJK atau buka menu <strong>Cetak &amp; Kunci</strong>
+            Pilih angkatan terlebih dahulu untuk memfilter kelas, atau langsung pindai LJK
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {allClassOptions.length > 1 && (
+          {/* Langkah 1: Pilih Angkatan Dulu */}
+          <select
+            value={filterAngkatanCard}
+            onChange={(e) => {
+              const val = e.target.value as 'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12';
+              setFilterAngkatanCard(val);
+              setFilterKelasCard('SEMUA');
+            }}
+            className="border border-slate-300 bg-white rounded-xl px-3 py-2 text-xs font-semibold text-slate-800"
+          >
+            <option value="SEMUA">Semua Angkatan ({exams.length} Paket)</option>
+            {ANGKATAN_OPTIONS.map((ang) => {
+              const count = exams.filter((e) => detectAngkatanFromKelas(e.kelas) === ang).length;
+              return (
+                <option key={ang} value={ang}>
+                  Angkatan {ang} ({count} Paket)
+                </option>
+              );
+            })}
+          </select>
+
+          {/* Langkah 2: Baru Muncul Pilihan Rombel/Kelas pada Angkatan Tersebut */}
+          {filterAngkatanCard !== 'SEMUA' && cardClassesForSelectedAngkatan.length > 0 && (
             <select
               value={filterKelasCard}
               onChange={(e) => setFilterKelasCard(e.target.value)}
-              className="border border-slate-300 bg-white rounded-xl px-3 py-2 text-xs font-semibold text-slate-800"
+              className="border border-blue-400 bg-blue-50/60 rounded-xl px-3 py-2 text-xs font-bold text-blue-950"
             >
-              <option value="SEMUA">Semua Kelas ({exams.length})</option>
-              {allClassOptions.map((kls) => (
+              <option value="SEMUA">
+                Semua Rombel {filterAngkatanCard} ({cardClassesForSelectedAngkatan.length} Kelas)
+              </option>
+              {cardClassesForSelectedAngkatan.map((kls) => (
                 <option key={kls} value={kls}>
                   {kls}
                 </option>
@@ -499,7 +597,10 @@ export default function ExamPage({
 
           <button
             type="button"
-            onClick={() => setShowKeyFormModal(true)}
+            onClick={() => {
+              setSelectedFormAngkatan('');
+              setShowKeyFormModal(true);
+            }}
             className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5 shrink-0" />
@@ -520,7 +621,10 @@ export default function ExamPage({
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             <button
               type="button"
-              onClick={() => setShowKeyFormModal(true)}
+              onClick={() => {
+                setSelectedFormAngkatan('');
+                setShowKeyFormModal(true);
+              }}
               className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
@@ -681,7 +785,7 @@ export default function ExamPage({
               (() => {
                 const currentExamId = activeManagedExam.id;
                 const defaultSingle = resolveStudentsForExamPrint(activeManagedExam);
-                const availablePrintClasses = Array.from(
+                const allAvailablePrintClasses = Array.from(
                   new Set([
                     defaultSingle.targetKelasLabel,
                     activeManagedExam.kelas,
@@ -689,6 +793,14 @@ export default function ExamPage({
                     ...allClassOptions,
                   ].filter(Boolean))
                 );
+                const availablePrintClassesInAngkatan = allAvailablePrintClasses.filter(
+                  (kls) => detectAngkatanFromKelas(kls) === selectedPrintAngkatan
+                );
+                const visiblePrintClasses =
+                  availablePrintClassesInAngkatan.length > 0
+                    ? availablePrintClassesInAngkatan
+                    : [selectedPrintAngkatan];
+
                 const checkedPrintClasses =
                   printMultiClassesByExam[currentExamId] &&
                   printMultiClassesByExam[currentExamId].length > 0
@@ -727,82 +839,144 @@ export default function ExamPage({
 
                 return (
                   <div className="space-y-4">
-                    {/* Pengaturan Multi-Kelas / Rombel untuk Identitas LJK Lengkap & Salin Paket */}
+                    {/* Pengaturan Multi-Kelas / Rombel (Pilih Angkatan Dulu -> Baru Muncul Kelasnya) */}
                     <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <span className="font-bold text-slate-800 block">
-                            Pilih Kelas / Rombel LJK (Bisa Centang &gt;1 Kelas)
-                          </span>
-                          <span className="text-slate-500">
-                            {selectedClasses.length} Kelas dipilih ({targetKelasLabel}) ·{' '}
-                            {hasRegisteredRoster
-                              ? `${targetStudents.length} nama siswa terdaftar`
-                              : `${targetStudents.length} nomor presensi`}
-                          </span>
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="font-bold text-slate-800 block">
+                              1. Pilih Angkatan Kelas Terlebih Dahulu
+                            </span>
+                            <span className="text-slate-500">
+                              Pilih angkatan agar daftar rombel kelas tertata rapi &amp; tidak menumpuk
+                            </span>
+                          </div>
                         </div>
 
-                        {availablePrintClasses.length > 1 && (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setPrintMultiClassesByExam((prev) => ({
-                                  ...prev,
-                                  [activeManagedExam.id]: availablePrintClasses,
-                                }))
-                              }
-                              className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-semibold cursor-pointer"
-                            >
-                              Centang Semua ({availablePrintClasses.length})
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setPrintMultiClassesByExam((prev) => ({
-                                  ...prev,
-                                  [activeManagedExam.id]: [defaultSingle.targetKelasLabel],
-                                }))
-                              }
-                              className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-lg text-[11px] font-semibold cursor-pointer"
-                            >
-                              Reset
-                            </button>
-                          </div>
-                        )}
+                        {/* Tab Pilihan Angkatan (Kelas 10, Kelas 11, Kelas 12) */}
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {ANGKATAN_OPTIONS.map((ang) => {
+                            const isActiveAng = selectedPrintAngkatan === ang;
+                            const countInAng = allAvailablePrintClasses.filter(
+                              (c) => detectAngkatanFromKelas(c) === ang
+                            ).length;
+                            return (
+                              <button
+                                key={ang}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedPrintAngkatan(ang);
+                                  const classesOfAng = allAvailablePrintClasses.filter(
+                                    (c) => detectAngkatanFromKelas(c) === ang
+                                  );
+                                  const firstKls = classesOfAng[0] || ang;
+                                  setPrintMultiClassesByExam((prev) => ({
+                                    ...prev,
+                                    [currentExamId]: [firstKls],
+                                  }));
+                                  setPrintClassOverrideByExam((prev) => ({
+                                    ...prev,
+                                    [currentExamId]: firstKls,
+                                  }));
+                                }}
+                                className={`py-2 px-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                                  isActiveAng
+                                    ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                                    : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-800'
+                                }`}
+                              >
+                                <span className="font-bold block text-xs">
+                                  Angkatan {ang}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-mono ${
+                                    isActiveAng ? 'text-blue-100' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {countInAng || 1} Rombel Kelas
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
 
-                      {/* Daftar Checkbox Kelas untuk Cetak Sekaligus / Terapkan Kunci */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto p-1 bg-white border border-slate-200 rounded-lg">
-                        {availablePrintClasses.map((kls) => {
-                          const isChecked = checkedPrintClasses.includes(kls);
-                          const studentCount = students.filter(
-                            (s) => s.kelas.trim().toLowerCase() === kls.toLowerCase()
-                          ).length;
-                          return (
-                            <label
-                              key={kls}
-                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs cursor-pointer transition-colors ${
-                                isChecked
-                                  ? 'bg-blue-50 border-blue-400 text-blue-950 font-bold'
-                                  : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <input
-                                  type="checkbox"
-                                  checked={isChecked}
-                                  onChange={() => togglePrintClass(kls)}
-                                  className="rounded text-blue-600 shrink-0"
-                                />
-                                <span className="truncate">{kls}</span>
-                              </div>
-                              <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                                {studentCount > 0 ? `${studentCount} Siswa` : `${guruPrintJumlahSiswa} LJK`}
-                              </span>
-                            </label>
-                          );
-                        })}
+                      {/* Langkah 2: Daftar Kelas pada Angkatan Terpilih */}
+                      <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="font-bold text-slate-800 block">
+                              2. Centang Rombel pada Angkatan {selectedPrintAngkatan}
+                            </span>
+                            <span className="text-slate-500">
+                              {selectedClasses.length} Kelas dipilih ({targetKelasLabel}) ·{' '}
+                              {hasRegisteredRoster
+                                ? `${targetStudents.length} nama siswa terdaftar`
+                                : `${targetStudents.length} nomor presensi`}
+                            </span>
+                          </div>
+
+                          {visiblePrintClasses.length > 1 && (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPrintMultiClassesByExam((prev) => ({
+                                    ...prev,
+                                    [currentExamId]: visiblePrintClasses,
+                                  }))
+                                }
+                                className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                              >
+                                Centang Semua {selectedPrintAngkatan} ({visiblePrintClasses.length})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPrintMultiClassesByExam((prev) => ({
+                                    ...prev,
+                                    [currentExamId]: [visiblePrintClasses[0] || selectedPrintAngkatan],
+                                  }))
+                                }
+                                className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                              >
+                                Reset (1 Kelas)
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto p-1 bg-white border border-slate-200 rounded-lg">
+                          {visiblePrintClasses.map((kls) => {
+                            const isChecked = checkedPrintClasses.includes(kls);
+                            const studentCount = students.filter(
+                              (s) => s.kelas.trim().toLowerCase() === kls.toLowerCase()
+                            ).length;
+                            return (
+                              <label
+                                key={kls}
+                                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs cursor-pointer transition-colors ${
+                                  isChecked
+                                    ? 'bg-blue-50 border-blue-400 text-blue-950 font-bold'
+                                    : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() => togglePrintClass(kls)}
+                                    className="rounded text-blue-600 shrink-0"
+                                  />
+                                  <span className="truncate">{kls}</span>
+                                </div>
+                                <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                                  {studentCount > 0 ? `${studentCount} Siswa` : `${guruPrintJumlahSiswa} LJK`}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       {/* Tombol 1-Klik Terapkan / Salin Kunci Jawaban ke Kelas Tercentang Lainnya */}
@@ -1170,69 +1344,70 @@ export default function ExamPage({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="sm:col-span-2 p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <label className="font-bold text-slate-800 block">
-                      1. Pilih Kelas / Rombel Ujian (Bisa Centang Lebih dari Satu Kelas)
-                    </label>
-                    <span className="text-[11px] text-slate-500">
-                      Tercentang:{' '}
-                      <strong className="text-blue-700">
-                        {effectiveSelectedKelasList.length} Kelas ({effectiveSelectedKelasList.join(', ')})
-                      </strong>
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {selectableClassOptions.length > 1 && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onChangeSelectedKelasList(selectableClassOptions);
-                            if (selectableClassOptions[0]) {
-                              onChangeKelasGuru(selectableClassOptions[0]);
-                            }
-                          }}
-                          className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-semibold cursor-pointer"
-                        >
-                          Centang Semua ({selectableClassOptions.length})
-                        </button>
-                        {selectableClassOptions.filter((c) => c.includes('10')).length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const k10 = selectableClassOptions.filter((c) => c.includes('10'));
-                              onChangeSelectedKelasList(k10);
-                              if (k10[0]) onChangeKelasGuru(k10[0]);
-                              onChangeJenjangGuruFilter('Kelas 10');
-                            }}
-                            className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-semibold cursor-pointer"
-                          >
-                            Semua Kelas 10
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const first = selectableClassOptions[0] || 'Kelas 10';
-                            onChangeSelectedKelasList([first]);
-                            onChangeKelasGuru(first);
-                          }}
-                          className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-lg text-[11px] font-semibold cursor-pointer"
-                        >
-                          Reset (1 Kelas)
-                        </button>
-                      </>
-                    )}
+              <div className="sm:col-span-2 p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                {/* LANGKAH 1A: PILIH ANGKATAN DULU (Kelas 10 / Kelas 11 / Kelas 12) */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <label className="font-bold text-slate-900 block">
+                        1. Pilih Angkatan Kelas Terlebih Dahulu
+                      </label>
+                      <span className="text-[11px] text-slate-500">
+                        Klik angkatan (Kelas 10, 11, atau 12) agar daftar rombel kelas tidak menumpuk
+                      </span>
+                    </div>
                     <button
                       type="button"
                       onClick={onToggleCustomGuruKelas}
-                      className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
+                      className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
                     >
-                      {isCustomGuruKelas ? 'Tutup Input' : '+ Tambah / Ketik Kelas'}
+                      {isCustomGuruKelas ? 'Tutup Input Rombel' : '+ Tambah / Ketik Kelas'}
                     </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    {ANGKATAN_OPTIONS.map((ang) => {
+                      const isActiveAngkatan = selectedFormAngkatan === ang;
+                      const listInAng = classesByAngkatan[ang] || [];
+                      const checkedInAngCount = selectedKelasList.filter(
+                        (c) => detectAngkatanFromKelas(c) === ang
+                      ).length;
+
+                      return (
+                        <button
+                          key={ang}
+                          type="button"
+                          onClick={() => handleSelectFormAngkatan(ang)}
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            isActiveAngkatan
+                              ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                              : 'bg-white hover:bg-blue-50/60 border-slate-200 text-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-bold text-xs">Angkatan {ang}</span>
+                            {checkedInAngCount > 0 && (
+                              <span
+                                className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-md ${
+                                  isActiveAngkatan
+                                    ? 'bg-blue-800 text-white'
+                                    : 'bg-blue-100 text-blue-800'
+                                }`}
+                              >
+                                {checkedInAngCount} dipilih
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className={`text-[10px] font-mono block mt-0.5 ${
+                              isActiveAngkatan ? 'text-blue-100' : 'text-slate-500'
+                            }`}
+                          >
+                            {listInAng.length} Rombel Kelas
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -1255,40 +1430,91 @@ export default function ExamPage({
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto p-1 bg-white border border-slate-200 rounded-lg">
-                  {selectableClassOptions.map((kls) => {
-                    const isChecked = selectedKelasList.includes(kls);
-                    const countSiswa = students.filter(
-                      (s) => s.kelas.trim().toLowerCase() === kls.toLowerCase()
-                    ).length;
+                {/* LANGKAH 1B: BARU MUNCUL DAFTAR ROMBEL / KELAS SESUAI ANGKATAN YANG DIPILIH */}
+                {!selectedFormAngkatan ? (
+                  <div className="p-3 bg-white border border-dashed border-slate-300 rounded-xl text-center text-xs text-slate-500">
+                    Silakan pilih salah satu <strong>Angkatan Kelas (Kelas 10 / Kelas 11 / Kelas 12)</strong> di atas terlebih dahulu untuk menampilkan daftar rombel kelasnya.
+                  </div>
+                ) : (
+                  <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-slate-800 block">
+                          Daftar Rombel / Kelas — Angkatan {selectedFormAngkatan}
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          Tercentang:{' '}
+                          <strong className="text-blue-700">
+                            {effectiveSelectedKelasList.length} Kelas ({effectiveSelectedKelasList.join(', ')})
+                          </strong>
+                        </span>
+                      </div>
 
-                    return (
-                      <label
-                        key={kls}
-                        className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${
-                          isChecked
-                            ? 'bg-blue-50 border-blue-500 text-blue-950 font-bold shadow-2xs'
-                            : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => toggleKelasCheckbox(kls)}
-                            className="rounded text-blue-600 shrink-0"
-                          />
-                          <span className="truncate">{kls}</span>
+                      {classesForActiveFormAngkatan.length > 1 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onChangeSelectedKelasList(classesForActiveFormAngkatan);
+                              if (classesForActiveFormAngkatan[0]) {
+                                onChangeKelasGuru(classesForActiveFormAngkatan[0]);
+                              }
+                            }}
+                            className="px-2.5 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          >
+                            Centang Semua {selectedFormAngkatan} ({classesForActiveFormAngkatan.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const first = classesForActiveFormAngkatan[0] || selectedFormAngkatan;
+                              onChangeSelectedKelasList([first]);
+                              onChangeKelasGuru(first);
+                            }}
+                            className="px-2.5 py-1 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          >
+                            Reset (1 Kelas)
+                          </button>
                         </div>
-                        {countSiswa > 0 && (
-                          <span className="text-[10px] font-mono px-1.5 py-0.5 bg-white border border-slate-200 rounded text-slate-600 shrink-0">
-                            {countSiswa} Siswa
-                          </span>
-                        )}
-                      </label>
-                    );
-                  })}
-                </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto p-1 bg-white border border-slate-200 rounded-lg">
+                      {classesForActiveFormAngkatan.map((kls) => {
+                        const isChecked = selectedKelasList.includes(kls);
+                        const countSiswa = students.filter(
+                          (s) => s.kelas.trim().toLowerCase() === kls.toLowerCase()
+                        ).length;
+
+                        return (
+                          <label
+                            key={kls}
+                            className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${
+                              isChecked
+                                ? 'bg-blue-50 border-blue-500 text-blue-950 font-bold shadow-2xs'
+                                : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => toggleKelasCheckbox(kls)}
+                                className="rounded text-blue-600 shrink-0"
+                              />
+                              <span className="truncate">{kls}</span>
+                            </div>
+                            {countSiswa > 0 && (
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 bg-white border border-slate-200 rounded text-slate-600 shrink-0">
+                                {countSiswa} Siswa
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="sm:col-span-2">

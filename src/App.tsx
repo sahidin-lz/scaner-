@@ -22,6 +22,7 @@ import {
   X,
   ShieldCheck,
   Lock,
+  Printer,
 } from 'lucide-react';
 import {
   db,
@@ -374,6 +375,7 @@ export default function App() {
 
   // Fullscreen Scanner Overlay (Terpisah dari navbar & halaman rekap)
   const [scannerFullscreenOpen, setScannerFullscreenOpen] = useState(false);
+  const [mapIdentityModalTrigger, setMapIdentityModalTrigger] = useState(0);
 
   // Modal Login Admin (sahidin30@gmail.com / 123456)
   const [showAdminLoginModal, setShowAdminLoginModal] = useState(false);
@@ -1951,6 +1953,19 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => {
+                setRoleMode('guru');
+                setTab('ujian');
+                setMapIdentityModalTrigger((prev) => prev + 1);
+              }}
+              className="hover:text-emerald-700 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent cursor-pointer inline-flex items-center gap-1.5 font-semibold text-emerald-700"
+              title="Download PDF Identitas Semua Paket Ujian untuk ditempel di Map Soal"
+            >
+              <Printer className="w-4 h-4" />
+              Identitas Map Soal (PDF)
+            </button>
+            <button
+              type="button"
               onClick={() => openFullscreenScannerForExam(selectedExam, scanKelasFilter)}
               className="hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent cursor-pointer inline-flex items-center gap-1.5 font-semibold text-blue-600"
             >
@@ -2179,6 +2194,7 @@ export default function App() {
             onStartFullscreenScan={(ex, kls) => openFullscreenScannerForExam(ex, kls)}
             buildFallbackClassStudents={buildFallbackClassStudents}
             showNotification={showNotification}
+            openMapIdentityTrigger={mapIdentityModalTrigger}
           />
         )}
 
@@ -2273,8 +2289,8 @@ export default function App() {
       {/* Fixed Bottom Thumb-Zone Navigation Bar for Mobile Screen (md:hidden) */}
       <nav
         className={`fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid ${
-          isAdminLoggedIn ? 'grid-cols-4' : 'grid-cols-3'
-        } items-center h-16 md:hidden px-2`}
+          isAdminLoggedIn ? 'grid-cols-5' : 'grid-cols-4'
+        } items-center h-16 md:hidden px-1.5`}
       >
         <button
           type="button"
@@ -2285,6 +2301,19 @@ export default function App() {
         >
           <FileText className="w-5 h-5" />
           <span className="text-[10px] tracking-tight mt-0.5">Ujian &amp; LJK</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setRoleMode('guru');
+            setTab('ujian');
+            setMapIdentityModalTrigger((prev) => prev + 1);
+          }}
+          className="flex flex-col items-center justify-center min-h-[44px] rounded-xl text-emerald-700 font-bold cursor-pointer"
+        >
+          <Printer className="w-5 h-5" />
+          <span className="text-[10px] tracking-tight mt-0.5">Map Soal</span>
         </button>
 
         <button

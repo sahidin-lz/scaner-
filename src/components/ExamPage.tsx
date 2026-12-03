@@ -73,6 +73,7 @@ interface Props {
   onStartFullscreenScan: (exam: Exam, targetKelas: string) => void;
   buildFallbackClassStudents: (kelasLabel: string, count: number) => Student[];
   showNotification: (text: string, type?: 'success' | 'warning') => void;
+  openMapIdentityTrigger?: number;
 }
 
 export default function ExamPage({
@@ -124,6 +125,7 @@ export default function ExamPage({
   onStartFullscreenScan,
   buildFallbackClassStudents,
   showNotification,
+  openMapIdentityTrigger,
 }: Props) {
   // Modal membuat / mengedit paket ujian & upload kunci otomatis
   const [showKeyFormModal, setShowKeyFormModal] = useState(false);
@@ -574,6 +576,12 @@ export default function ExamPage({
     setShowMapIdentityModal(true);
   }
 
+  React.useEffect(() => {
+    if (openMapIdentityTrigger && openMapIdentityTrigger > 0) {
+      openMapIdentityModalWithDefaults();
+    }
+  }, [openMapIdentityTrigger]);
+
   async function handleDownloadSelectedMapIdentitiesPdf() {
     const selectedExams = exams.filter((e) => checkedMapExamIds.includes(e.id));
     if (selectedExams.length === 0) {
@@ -680,20 +688,18 @@ export default function ExamPage({
             </button>
           )}
 
-          {exams.length > 0 && (
-            <button
-              type="button"
-              onClick={openMapIdentityModalWithDefaults}
-              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-              title="Download PDF Identitas Paket Ujian untuk ditempel di Map Soal"
-            >
-              <Printer className="w-3.5 h-3.5 shrink-0" />
-              <span>
-                Identitas Map Soal (PDF)
-                {checkedMapExamIds.length > 0 ? ` · ${checkedMapExamIds.length}` : ''}
-              </span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={openMapIdentityModalWithDefaults}
+            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            title="Download PDF Identitas Semua Paket Ujian yang dicentang untuk Map Soal"
+          >
+            <Printer className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Download Identitas Map Soal (PDF)
+              {checkedMapExamIds.length > 0 ? ` · ${checkedMapExamIds.length} Paket` : ''}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -733,7 +739,71 @@ export default function ExamPage({
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+        <div className="space-y-3">
+          {/* BAR MENU CEKLIS & DOWNLOAD IDENTITAS MAP SOAL (PDF) */}
+          <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-3 sm:px-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              <label className="inline-flex items-center gap-2 font-bold text-emerald-950 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={
+                    visibleExams.length > 0 &&
+                    visibleExams.every((ex) => checkedMapExamIds.includes(ex.id))
+                  }
+                  onChange={() => {
+                    const allVisibleChecked =
+                      visibleExams.length > 0 &&
+                      visibleExams.every((ex) => checkedMapExamIds.includes(ex.id));
+                    if (allVisibleChecked) {
+                      const visibleSet = new Set(visibleExams.map((e) => e.id));
+                      setCheckedMapExamIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+                    } else {
+                      const combined = Array.from(
+                        new Set([...checkedMapExamIds, ...visibleExams.map((e) => e.id)])
+                      );
+                      setCheckedMapExamIds(combined);
+                    }
+                  }}
+                  className="rounded text-emerald-600 w-4 h-4 cursor-pointer"
+                />
+                <span>Centang Semua Paket ({visibleExams.length})</span>
+              </label>
+              <span className="text-emerald-800">
+                · Terpilih <strong className="font-mono">{checkedMapExamIds.length} Paket</strong> untuk dibuatkan Identitas Map Soal
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={openMapIdentityModalWithDefaults}
+                className="px-3 py-1.5 bg-white hover:bg-emerald-100/70 text-emerald-900 border border-emerald-300 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <CheckSquare className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                <span>Pilih Daftar Paket &amp; Ukuran</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (checkedMapExamIds.length === 0) {
+                    openMapIdentityModalWithDefaults();
+                  } else {
+                    handleDownloadSelectedMapIdentitiesPdf();
+                  }
+                }}
+                className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <FileDown className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Download PDF Identitas Map Soal
+                  {checkedMapExamIds.length > 0 ? ` (${checkedMapExamIds.length} Paket)` : ''}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
           {visibleExams.map((ex) => {
             const { targetKelasLabel, targetStudents, hasRegisteredRoster } =
               resolveStudentsForExamPrint(ex);
@@ -838,6 +908,7 @@ export default function ExamPage({
               </div>
             );
           })}
+          </div>
         </div>
       )}
 

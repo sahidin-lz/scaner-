@@ -20,6 +20,7 @@ import {
   Subject,
   Exam,
 } from '../lib/ljkGenerator';
+import { analyzeWeightCombinationsFor100 } from '../lib/excelHelper';
 
 interface Props {
   exams: Exam[];
@@ -47,6 +48,8 @@ interface Props {
   onChangeNamaUjian: (v: string) => void;
   jumlahSoal: number;
   onChangeJumlahSoal: (v: number) => void;
+  jumlahSoalPGK: number;
+  onChangeJumlahSoalPGK: (v: number) => void;
   bobotPG: number;
   onChangeBobotPG: (v: number) => void;
   bobotPGK: number;
@@ -93,6 +96,8 @@ export default function ExamPage({
   onChangeNamaUjian,
   jumlahSoal,
   onChangeJumlahSoal,
+  jumlahSoalPGK,
+  onChangeJumlahSoalPGK,
   bobotPG,
   onChangeBobotPG,
   bobotPGK,
@@ -120,6 +125,7 @@ export default function ExamPage({
 
   const [filterKelasCard, setFilterKelasCard] = useState<string>('SEMUA');
   const [printClassOverrideByExam, setPrintClassOverrideByExam] = useState<Record<string, string>>({});
+  const [autoLock100, setAutoLock100] = useState<boolean>(true);
 
   const registeredStudentClasses = React.useMemo(() => {
     return Array.from(new Set(students.map((s) => s.kelas.trim()).filter(Boolean))).sort();
@@ -183,6 +189,17 @@ export default function ExamPage({
     onChangeMapelGuru(ex.mapel);
     onChangeNamaUjian(ex.namaUjian);
     onChangeJumlahSoal(ex.jumlahSoal);
+
+    const keyItems = Array.from({ length: ex.jumlahSoal }, (_, idx) => {
+      return ex.kunciJawaban[String(idx + 1)];
+    }).filter(Boolean);
+
+    const pgkItems = keyItems.filter((k) => k.type === 'PGK' || k.answers.length > 1);
+    const mcItems = keyItems.filter((k) => k.type !== 'PGK' && k.answers.length <= 1);
+    onChangeJumlahSoalPGK(pgkItems.length);
+    if (mcItems[0]?.weight) onChangeBobotPG(mcItems[0].weight);
+    if (pgkItems[0]?.weight) onChangeBobotPGK(pgkItems[0].weight);
+
     const orderedKeys = Array.from({ length: ex.jumlahSoal }, (_, idx) => {
       const k = ex.kunciJawaban[String(idx + 1)];
       return k ? k.answers.join('') : 'A';
@@ -190,6 +207,131 @@ export default function ExamPage({
     onChangeKunciText(orderedKeys.join(' '));
     setManagedExam(null);
     setShowKeyFormModal(true);
+  }
+
+  // Perhitungan Live Komposisi PG Biasa (MC) & PG Kompleks (PGK) Berbasis Persentase (Total = 100%)
+  const safeTotalSoal = Math.min(40, Math.max(1, Math.round(Number(jumlahSoal) || 1)));
+  const safeSoalPGK = Math.min(
+    safeTotalSoal,
+    Math.max(0, Math.round(Number(jumlahSoalPGK) || 0))
+  );
+  const safeSoalMC = safeTotalSoal - safeSoalPGK;
+
+  const weightPresets100 = React.useMemo(
+    () => analyzeWeightCombinationsFor100(safeTotalSoal, safeSoalPGK),
+    [safeTotalSoal, safeSoalPGK]
+  );
+
+  const rawSubtotalMC = safeSoalMC * (Number(bobotPG) || 0);
+  const rawSubtotalPGK = safeSoalPGK * (Number(bobotPGK) || 0);
+  const rawTotalMax = rawSubtotalMC + rawSubtotalPGK;
+
+  // Persentase Bobot Total PG Biasa (%) & PG Kompleks (%)
+  const persenPG =
+    safeSoalMC === 0
+      ? 0
+      : safeSoalPGK === 0
+      ? 100
+      : rawTotalMax > 0
+      ? Number(((rawSubtotalMC / rawTotalMax) * 100).toFixed(1))
+      : 70;
+  const persenPGK =
+    safeSoalPGK === 0
+      ? 0
+      : safeSoalMC === 0
+      ? 100
+      : Number((100 - persenPG).toFixed(1));
+
+  const subtotalMC = Number(rawSubtotalMC.toFixed(1));
+  const subtotalPGK = Number(rawSubtotalPGK.toFixed(1));
+  const currentTotalMaxPoin = Number((rawSubtotalMC + rawSubtotalPGK).toFixed(1));
+  const isExact100 = Math.abs(currentTotalMaxPoin - 100) <= 0.15;
+
+  const bobotPerSoalMCDisplay = Number((Number(bobotPG) || 0).toFixed(2));
+  const bobotPerSoalPGKDisplay = Number((Number(bobotPGK) || 0).toFixed(2));
+
+  function applyPercentageSplit(nextPersenMC: number, totalQ: number, pgkQ: number) {
+    const mcQ = totalQ - pgkQ;
+    if (pgkQ <= 0) {
+      onChangeBobotPG(Number((100 / Math.max(1, mcQ)).toFixed(4)));
+      onChangeBobotPGK(0);
+      return;
+    }
+    if (mcQ <= 0) {
+      onChangeBobotPG(0);
+      onChangeBobotPGK(Number((100 / Math.max(1, pgkQ)).toFixed(4)));
+      return;
+    }
+    const clampedPctMC = Math.min(99, Math.max(1, Number(nextPersenMC) || 70));
+    const clampedPctPGK = Number((100 - clampedPctMC).toFixed(2));
+    onChangeBobotPG(Number((clampedPctMC / mcQ).toFixed(4)));
+    onChangeBobotPGK(Number((clampedPctPGK / pgkQ).toFixed(4)));
+  }
+
+  function handleChangeTotalSoalWithAuto100(nextTotalRaw: number) {
+    const clampedTotal = Math.min(40, Math.max(1, Math.round(nextTotalRaw || 1)));
+    const clampedPgk = Math.min(clampedTotal, safeSoalPGK);
+    onChangeJumlahSoal(clampedTotal);
+    if (clampedPgk !== safeSoalPGK) {
+      onChangeJumlahSoalPGK(clampedPgk);
+    }
+    if (autoLock100) {
+      const top = analyzeWeightCombinationsFor100(clampedTotal, clampedPgk)[0];
+      if (top) {
+        onChangeBobotPG(top.bobotMC);
+        onChangeBobotPGK(top.bobotPGK);
+      }
+    }
+  }
+
+  function handleChangeSoalMcWithAuto100(nextMcRaw: number) {
+    const clampedMc = Math.min(
+      safeTotalSoal,
+      Math.max(0, Math.round(nextMcRaw || 0))
+    );
+    const nextPgk = safeTotalSoal - clampedMc;
+    handleChangeSoalPgkWithAuto100(nextPgk);
+  }
+
+  function handleChangeSoalPgkWithAuto100(nextPgkRaw: number) {
+    const clampedPgk = Math.min(
+      safeTotalSoal,
+      Math.max(0, Math.round(nextPgkRaw || 0))
+    );
+    onChangeJumlahSoalPGK(clampedPgk);
+    if (autoLock100) {
+      const top = analyzeWeightCombinationsFor100(safeTotalSoal, clampedPgk)[0];
+      if (top) {
+        onChangeBobotPG(top.bobotMC);
+        onChangeBobotPGK(top.bobotPGK);
+      }
+    }
+  }
+
+  function handleChangePersenMcInput(nextPctMcRaw: number) {
+    applyPercentageSplit(nextPctMcRaw, safeTotalSoal, safeSoalPGK);
+  }
+
+  function handleChangePersenPgkInput(nextPctPgkRaw: number) {
+    const clampedPctPgk = Math.min(99, Math.max(1, Number(nextPctPgkRaw) || 30));
+    applyPercentageSplit(100 - clampedPctPgk, safeTotalSoal, safeSoalPGK);
+  }
+
+  function handleGenerateSampleKeyMatchingCounts() {
+    const opts = ['A', 'B', 'C', 'D', 'E'];
+    const pgkOpts = ['AC', 'BDE', 'ABD', 'CE', 'ACE', 'BC', 'AD', 'CDE'];
+    const existingTokens = kunciText.toUpperCase().split(/[\s,]+/).filter(Boolean);
+    const nextTokens: string[] = [];
+    for (let i = 0; i < safeTotalSoal; i++) {
+      const isTrailingPgk = i >= safeSoalMC;
+      const curr = (existingTokens[i] || '').replace(/[^A-E]/g, '');
+      if (isTrailingPgk) {
+        nextTokens.push(curr.length > 1 ? curr : pgkOpts[(i - safeSoalMC) % pgkOpts.length]);
+      } else {
+        nextTokens.push(curr.length === 1 ? curr : opts[i % opts.length]);
+      }
+    }
+    onChangeKunciText(nextTokens.join(' '));
   }
 
   function openManageExamModal(ex: Exam, initialTab: 'cetak' | 'kunci' = 'cetak') {
@@ -597,67 +739,124 @@ export default function ExamPage({
                 );
               })()
             ) : (
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-slate-500">
-                    Nomor 01 s.d. {String(activeManagedExam.jumlahSoal).padStart(2, '0')} aktif dinilai
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={onDownloadKeyTemplate}
-                      className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Template Kunci (.xlsx)
-                    </button>
-                    <label className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
-                      <FileSpreadsheet className="w-3.5 h-3.5" />
-                      <span>Upload Kunci Otomatis</span>
-                      <input
-                        type="file"
-                        accept=".xlsx,.xls"
-                        onChange={onUploadKeyExcel}
-                        disabled={loading}
-                        className="hidden"
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => openEditExamModal(activeManagedExam)}
-                      className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <KeyRound className="w-3.5 h-3.5" />
-                      Edit Manual
-                    </button>
-                  </div>
-                </div>
+              (() => {
+                const managedKeyList = Array.from(
+                  { length: activeManagedExam.jumlahSoal },
+                  (_, idx) => activeManagedExam.kunciJawaban[String(idx + 1)]
+                ).filter(Boolean);
+                const managedPgkList = managedKeyList.filter(
+                  (k) => k.type === 'PGK' || k.answers.length > 1
+                );
+                const managedMcList = managedKeyList.filter(
+                  (k) => k.type !== 'PGK' && k.answers.length <= 1
+                );
+                const managedMcWeight = Number((managedMcList[0]?.weight ?? 0).toFixed(2));
+                const managedPgkWeight = Number((managedPgkList[0]?.weight ?? 0).toFixed(2));
+                const managedMcSub = Number(
+                  managedMcList.reduce((acc, k) => acc + (k.weight || 0), 0).toFixed(1)
+                );
+                const managedPgkSub = Number(
+                  managedPgkList.reduce((acc, k) => acc + (k.weight || 0), 0).toFixed(1)
+                );
+                const managedTotalMax = Number((managedMcSub + managedPgkSub).toFixed(1));
+                const managedMcPct =
+                  managedTotalMax > 0
+                    ? Number(((managedMcSub / managedTotalMax) * 100).toFixed(1))
+                    : 0;
+                const managedPgkPct =
+                  managedTotalMax > 0
+                    ? Number(((managedPgkSub / managedTotalMax) * 100).toFixed(1))
+                    : 0;
 
-                <div className="grid grid-cols-5 sm:grid-cols-8 gap-1.5 text-xs font-mono tabular-nums max-h-60 overflow-y-auto p-1">
-                  {Array.from({ length: activeManagedExam.jumlahSoal }, (_, i) => {
-                    const qNo = String(i + 1);
-                    const k = activeManagedExam.kunciJawaban[qNo];
-                    if (!k) return null;
-                    const isPgk = k.type === 'PGK';
-                    return (
-                      <div
-                        key={qNo}
-                        className={`px-2 py-1.5 rounded-lg border flex items-center justify-between gap-1 ${
-                          isPgk
-                            ? 'bg-blue-50/60 border-blue-200 text-blue-950'
-                            : 'bg-slate-50 border-slate-200 text-slate-800'
-                        }`}
-                      >
-                        <span className="text-slate-500 text-[10px]">
-                          {qNo.padStart(2, '0')}
-                          {isPgk ? '*' : ''}
+                return (
+                  <div className="space-y-3">
+                    {/* Ringkasan Persentase Bobot Soal PG Biasa & PG Kompleks */}
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="space-y-0.5">
+                        <span className="font-bold text-slate-900 block">
+                          Komposisi &amp; Persentase Bobot ({activeManagedExam.jumlahSoal} Soal)
                         </span>
-                        <span className="font-bold truncate">{k.answers.join('')}</span>
+                        <span className="text-slate-600 font-mono">
+                          {managedMcList.length} PG Biasa ({managedMcPct}% · @{managedMcWeight}%/soal) +{' '}
+                          {managedPgkList.length} PG Kompleks ({managedPgkPct}% · @{managedPgkWeight}%/soal) ={' '}
+                          <strong className="text-emerald-700">
+                            100% (Nilai Akhir 100)
+                          </strong>
+                        </span>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
+                      <button
+                        type="button"
+                        onClick={() => openEditExamModal(activeManagedExam)}
+                        className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        Atur Persentase Bobot (%)
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-slate-500">
+                        Nomor 01 s.d. {String(activeManagedExam.jumlahSoal).padStart(2, '0')} aktif dinilai
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={onDownloadKeyTemplate}
+                          className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Template Kunci (.xlsx)
+                        </button>
+                        <label className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
+                          <FileSpreadsheet className="w-3.5 h-3.5" />
+                          <span>Upload Kunci Otomatis</span>
+                          <input
+                            type="file"
+                            accept=".xlsx,.xls"
+                            onChange={onUploadKeyExcel}
+                            disabled={loading}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-5 sm:grid-cols-8 gap-1.5 text-xs font-mono tabular-nums max-h-60 overflow-y-auto p-1">
+                      {Array.from({ length: activeManagedExam.jumlahSoal }, (_, i) => {
+                        const qNo = String(i + 1);
+                        const k = activeManagedExam.kunciJawaban[qNo];
+                        if (!k) return null;
+                        const isPgk = k.type === 'PGK' || k.answers.length > 1;
+                        return (
+                          <div
+                            key={qNo}
+                            title={`No.${qNo} (${isPgk ? 'MA/PGK' : 'MC/PG'}) · Kunci: ${k.answers.join('')} · Bobot: ${k.weight} poin`}
+                            className={`px-2 py-1.5 rounded-lg border flex flex-col justify-between gap-0.5 ${
+                              isPgk
+                                ? 'bg-blue-50/60 border-blue-200 text-blue-950'
+                                : 'bg-slate-50 border-slate-200 text-slate-800'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-slate-500">
+                                {qNo.padStart(2, '0')}
+                              </span>
+                              <span
+                                className={`text-[8px] font-bold ${
+                                  isPgk ? 'text-blue-600' : 'text-slate-400'
+                                }`}
+                              >
+                                {isPgk ? `MA·${k.weight}` : `MC·${k.weight}`}
+                              </span>
+                            </div>
+                            <span className="font-bold truncate">{k.answers.join('')}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()
             )}
 
             <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
@@ -852,9 +1051,9 @@ export default function ExamPage({
                 )}
               </div>
 
-              <div>
+              <div className="sm:col-span-2">
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Nama Kegiatan Ujian / PAS
+                  4. Nama Kegiatan Ujian / PAS
                 </label>
                 <input
                   type="text"
@@ -863,59 +1062,295 @@ export default function ExamPage({
                   className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"
                 />
               </div>
+            </div>
 
-              <div>
-                <label className="block font-bold text-blue-700 mb-1">
-                  Jumlah Soal Aktif (dari 40)
+            {/* PANEL FORM KOMPOSISI SOAL & PERSENTASE BOBOT (PG BIASA % + PG KOMPLEKS % = 100%) */}
+            <div className="p-3.5 bg-blue-50/60 border border-blue-200 rounded-xl space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="font-bold text-blue-950 block">
+                    5. Form Jumlah Soal &amp; Persentase Bobot (PG Biasa % + PG Kompleks % = 100%)
+                  </span>
+                  <span className="text-[11px] text-slate-600">
+                    Contoh: Total 40 Soal (35 PG Biasa + 5 PG Kompleks) → PG Biasa 70% (@2%/soal) + PG Kompleks 30% (@6%/soal) = 100%
+                  </span>
+                </div>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-blue-300 rounded-lg text-[11px] font-bold text-blue-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoLock100}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAutoLock100(checked);
+                      if (checked && weightPresets100[0]) {
+                        onChangeBobotPG(weightPresets100[0].bobotMC);
+                        onChangeBobotPGK(weightPresets100[0].bobotPGK);
+                      }
+                    }}
+                    className="rounded text-blue-600"
+                  />
+                  <span>Otomatis Pilih % Paling Bulat</span>
                 </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={40}
-                  value={jumlahSoal}
-                  onChange={(e) => onChangeJumlahSoal(Number(e.target.value))}
-                  className="w-full border border-blue-500 bg-blue-50/30 rounded-lg px-3 py-2 text-xs font-bold font-mono tabular-nums text-slate-900"
-                />
               </div>
 
-              <div>
-                <label className="block font-medium text-slate-600 mb-1">
-                  Bobot Poin PG
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  value={bobotPG}
-                  onChange={(e) => onChangeBobotPG(Number(e.target.value))}
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono tabular-nums"
-                />
+              {/* Baris 1: Total Soal, Jumlah PG Biasa, Jumlah PG Kompleks */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Total Soal Aktif (1–40)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={40}
+                    value={jumlahSoal}
+                    onChange={(e) => handleChangeTotalSoalWithAuto100(Number(e.target.value))}
+                    className="w-full border border-blue-400 bg-white rounded-lg px-2.5 py-2 text-xs font-bold font-mono tabular-nums text-slate-900"
+                  />
+                  <span className="text-[10px] text-slate-500 mt-0.5 block">
+                    {safeSoalMC} PG Biasa + {safeSoalPGK} PG Kompleks = {safeTotalSoal} Soal
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Jumlah Soal PG Biasa (MC)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={safeTotalSoal}
+                    value={safeSoalMC}
+                    onChange={(e) => handleChangeSoalMcWithAuto100(Number(e.target.value))}
+                    className="w-full border border-slate-300 bg-white rounded-lg px-2.5 py-2 text-xs font-bold font-mono tabular-nums text-slate-900"
+                  />
+                  <span className="text-[10px] text-slate-500 mt-0.5 block">
+                    Pilihan Ganda 1 Jawaban Benar
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-blue-800 mb-1">
+                    Jumlah Soal PG Kompleks (MA)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={safeTotalSoal}
+                    value={safeSoalPGK}
+                    onChange={(e) => handleChangeSoalPgkWithAuto100(Number(e.target.value))}
+                    className="w-full border border-blue-500 bg-white rounded-lg px-2.5 py-2 text-xs font-bold font-mono tabular-nums text-blue-950"
+                  />
+                  <span className="text-[10px] text-blue-700 font-semibold mt-0.5 block">
+                    Pilihan Ganda Kompleks (&gt;1 Jawaban)
+                  </span>
+                </div>
               </div>
 
-              <div>
-                <label className="block font-medium text-slate-600 mb-1">
-                  Bobot Poin PGK
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  value={bobotPGK}
-                  onChange={(e) => onChangeBobotPGK(Number(e.target.value))}
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono tabular-nums"
-                />
+              {/* Baris 2: Input Persentase Bobot PG Biasa (%) & Persentase Bobot PG Kompleks (%) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                <div className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label className="font-bold text-slate-800">
+                      Persentase Bobot PG Biasa (%)
+                    </label>
+                    <span className="text-[10px] font-mono font-bold text-slate-500">
+                      {safeSoalMC} Soal PG Biasa
+                    </span>
+                  </div>
+                  <div className="relative flex items-center">
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="any"
+                      value={persenPG}
+                      disabled={safeSoalMC === 0 || safeSoalPGK === 0}
+                      onChange={(e) => handleChangePersenMcInput(Number(e.target.value))}
+                      className="w-full border border-slate-300 bg-white disabled:bg-slate-100 rounded-lg pl-3 pr-8 py-2 text-sm font-bold font-mono tabular-nums text-slate-900"
+                    />
+                    <span className="absolute right-3 font-bold text-slate-500">%</span>
+                  </div>
+                  <span className="text-[11px] text-slate-600 font-mono block">
+                    {safeSoalMC > 0
+                      ? `${persenPG}% ÷ ${safeSoalMC} soal = ${bobotPerSoalMCDisplay}% (${bobotPerSoalMCDisplay} poin) / soal`
+                      : 'Tidak ada soal PG Biasa (0%)'}
+                  </span>
+                </div>
+
+                <div className="p-2.5 bg-white border border-blue-300 rounded-xl space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label className="font-bold text-blue-900">
+                      Persentase Bobot PG Kompleks (%)
+                    </label>
+                    <span className="text-[10px] font-mono font-bold text-blue-700">
+                      {safeSoalPGK} Soal PG Kompleks
+                    </span>
+                  </div>
+                  <div className="relative flex items-center">
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="any"
+                      value={persenPGK}
+                      disabled={safeSoalPGK === 0 || safeSoalMC === 0}
+                      onChange={(e) => handleChangePersenPgkInput(Number(e.target.value))}
+                      className="w-full border border-blue-400 bg-white disabled:bg-slate-100 rounded-lg pl-3 pr-8 py-2 text-sm font-bold font-mono tabular-nums text-blue-950"
+                    />
+                    <span className="absolute right-3 font-bold text-blue-700">%</span>
+                  </div>
+                  <span className="text-[11px] text-blue-800 font-mono block">
+                    {safeSoalPGK > 0
+                      ? `${persenPGK}% ÷ ${safeSoalPGK} soal = ${bobotPerSoalPGKDisplay}% (${bobotPerSoalPGKDisplay} poin) / soal`
+                      : 'Tidak ada soal PG Kompleks (0%)'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Status Bar Hasil Akhir = 100% (Nilai Akhir 100) */}
+              <div
+                className={`p-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                  isExact100
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                    : 'bg-amber-50 border-amber-300 text-amber-950'
+                }`}
+              >
+                <div className="font-mono text-[11px] sm:text-xs">
+                  <span className="font-semibold">Analisis Total Bobot: </span>
+                  <span>
+                    PG Biasa <strong>{persenPG}%</strong> ({safeSoalMC}×{bobotPerSoalMCDisplay}%) + PG Kompleks <strong>{persenPGK}%</strong> ({safeSoalPGK}×{bobotPerSoalPGKDisplay}%) ={' '}
+                  </span>
+                  <strong className="text-sm font-bold">
+                    {Number((persenPG + persenPGK).toFixed(1))}% (Nilai 100)
+                  </strong>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {isExact100 ? (
+                    <span className="px-2 py-0.5 bg-emerald-600 text-white rounded-md text-[10px] font-bold">
+                      ✓ PAS 100% (SKOR 100)
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const best = weightPresets100[0];
+                        if (best) {
+                          onChangeBobotPG(best.bobotMC);
+                          onChangeBobotPGK(best.bobotPGK);
+                        }
+                      }}
+                      className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[10px] font-bold cursor-pointer"
+                    >
+                      Pas-kan Jadi 100%
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Pilihan Rekomendasi Persentase Bobot Paling Gampang & Pas 100% */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-bold text-slate-700 block">
+                  Rekomendasi Persentase Bobot ({safeSoalMC} PG Biasa + {safeSoalPGK} PG Kompleks = 100% · Klik untuk Pakai):
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {weightPresets100.map((preset) => {
+                    const isActivePreset =
+                      Math.abs(persenPG - preset.persenMC) < 0.25 &&
+                      Math.abs(persenPGK - preset.persenPGK) < 0.25 &&
+                      isExact100;
+
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          onChangeBobotPG(preset.bobotMC);
+                          onChangeBobotPGK(preset.bobotPGK);
+                        }}
+                        className={`p-2 rounded-lg border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                          isActivePreset
+                            ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                            : 'bg-white hover:bg-blue-50/80 border-slate-200 text-slate-800'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-bold text-xs">
+                              {preset.label}
+                            </span>
+                            <span
+                              className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
+                                isActivePreset
+                                  ? 'bg-blue-800 text-blue-100'
+                                  : 'bg-blue-100 text-blue-800'
+                              }`}
+                            >
+                              {preset.badge}
+                            </span>
+                          </div>
+                          <p
+                            className={`text-[10px] font-mono mt-0.5 truncate ${
+                              isActivePreset ? 'text-blue-100' : 'text-slate-500'
+                            }`}
+                          >
+                            {preset.description}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-[10px] font-bold shrink-0 ${
+                            isActivePreset ? 'text-white' : 'text-blue-600'
+                          }`}
+                        >
+                          {isActivePreset ? 'Dipakai ✓' : 'Pakai'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-800">
-                Ketik Kunci Manual ({jumlahSoal} Soal · Pisahkan dengan spasi)
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-bold text-slate-800">
+                  Ketik Kunci Manual ({safeTotalSoal} Soal: {safeSoalMC} PG Biasa + {safeSoalPGK} PG Kompleks · Pisahkan spasi)
+                </label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleGenerateSampleKeyMatchingCounts}
+                    className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
+                  >
+                    + Sesuaikan Format Kunci ({safeSoalMC} PG Biasa &amp; {safeSoalPGK} PG Kompleks)
+                  </button>
+                </div>
+              </div>
               <textarea
                 rows={2}
                 value={kunciText}
-                onChange={(e) => onChangeKunciText(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  onChangeKunciText(val);
+                  const tokens = val
+                    .toUpperCase()
+                    .split(/[\s,]+/)
+                    .filter(Boolean)
+                    .slice(0, safeTotalSoal);
+                  const detectedMulti = tokens.filter(
+                    (t) => Array.from(new Set(t.replace(/[^A-E]/g, '').split(''))).length > 1
+                  ).length;
+                  if (detectedMulti > 0 && detectedMulti !== safeSoalPGK) {
+                    handleChangeSoalPgkWithAuto100(detectedMulti);
+                  }
+                }}
                 placeholder="Misal: A C B D E ... AC BDE"
                 className="w-full border border-slate-300 p-2.5 rounded-lg font-mono text-xs leading-relaxed resize-none"
               />
+              <p className="text-[11px] text-slate-500">
+                1 huruf (mis. <code className="font-mono font-bold">A</code>) = PG Biasa (@{bobotPerSoalMCDisplay}%/soal) · &gt;1 huruf (mis. <code className="font-mono font-bold">AC</code> / <code className="font-mono font-bold">BDE</code>) = PG Kompleks Humanis (@{bobotPerSoalPGKDisplay}%/soal, proporsional tanpa minus). Jika kunci multi-huruf kurang dari {safeSoalPGK}, maka {safeSoalPGK} nomor terakhir otomatis diset sebagai PG Kompleks.
+              </p>
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">

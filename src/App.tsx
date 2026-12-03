@@ -36,7 +36,10 @@ import {
   QuestionKey,
 } from './lib/ljkGenerator';
 import { DEFAULT_LJK_CAPACITY } from './lib/ljkLayout';
-import { ScanResult } from './lib/omrCameraEngine';
+import {
+  ScanResult,
+  recalculateResultWithManualAnswers,
+} from './lib/omrCameraEngine';
 import {
   parseStudentsExcel,
   parseAnswerKeyExcel,
@@ -456,7 +459,8 @@ export default function App() {
   const [kelasGuru, setKelasGuru] = useState('Kelas 10');
   const [isCustomGuruKelas, setIsCustomGuruKelas] = useState(false);
   const [customGuruKelasText, setCustomGuruKelasText] = useState('');
-  const [jumlahSoal, setJumlahSoal] = useState(25);
+  const [jumlahSoal, setJumlahSoal] = useState(40);
+  const [jumlahSoalPGK, setJumlahSoalPGK] = useState(5);
   const [bobotPG, setBobotPG] = useState(2);
   const [bobotPGK, setBobotPGK] = useState(6);
   const [kunciText, setKunciText] = useState('');
@@ -1298,12 +1302,47 @@ export default function App() {
       setKelasGuru(targetKelas);
       setNamaUjian(cleanNamaUjian);
       setJumlahSoal(total);
+      const allKeyItems = Object.values(kunciMap);
+      const uploadedPgkCount = allKeyItems.filter(
+        (k) => k.type === 'PGK' || k.answers.length > 1
+      ).length;
+      const sampleMc = allKeyItems.find((k) => k.type !== 'PGK' && k.answers.length <= 1);
+      const samplePgk = allKeyItems.find((k) => k.type === 'PGK' || k.answers.length > 1);
+      setJumlahSoalPGK(uploadedPgkCount);
+      if (sampleMc?.weight) setBobotPG(sampleMc.weight);
+      if (samplePgk?.weight) setBobotPGK(samplePgk.weight);
+
       const orderedKeys = Array.from({ length: total }, (_, idx) => {
         const k = kunciMap[String(idx + 1)];
         return k ? k.answers.join('') : 'A';
       });
       setKunciText(orderedKeys.join(' '));
       setIsCustomGuruKelas(false);
+
+      // Hitung ulang otomatis hasil scan yang sudah ada untuk ujian ini dengan bobot baru
+      let touchedBundles = false;
+      for (const [bId, bundle] of resultBundlesRef.current.entries()) {
+        if (bundle.examId === examDocId && bundle.hasilMap) {
+          const nextHasilMap: Record<string, StoredStudentResult> = {};
+          for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
+            const recalc = recalculateResultWithManualAnswers(
+              { ...res, previewImage: '' },
+              res.detailJawaban || {},
+              newExamObj
+            );
+            const { previewImage: _omit, ...stored } = recalc;
+            void _omit;
+            nextHasilMap[pKey] = stored;
+          }
+          bundle.hasilMap = nextHasilMap;
+          pendingBundleIdsRef.current.add(bId);
+          touchedBundles = true;
+        }
+      }
+      if (touchedBundles) {
+        rebuildResultsFromBundles();
+        flushPendingResultBundles();
+      }
 
       setDoc(doc(db, 'exams', examDocId), {
         schoolId: SCHOOL_ID,
@@ -1319,8 +1358,11 @@ export default function App() {
         handleFirestoreError(error, OperationType.CREATE, 'exams');
       });
 
+      const totalMaxWeight = Number(
+        allKeyItems.reduce((sum, k) => sum + (k.weight || 0), 0).toFixed(1)
+      );
       showNotification(
-        `Kunci jawaban LJK ${cleanMapel} (${targetKelas} · ${total} soal aktif) otomatis tersimpan!`
+        `Kunci jawaban LJK ${cleanMapel} (${targetKelas} · ${total - uploadedPgkCount} MC + ${uploadedPgkCount} PGK · Total Skor ${totalMaxWeight}) tersimpan!`
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'exams');
@@ -1361,17 +1403,53 @@ export default function App() {
     }
 
     const clampedSoal = Math.min(40, Math.max(1, Number(jumlahSoal) || 1));
+    const clampedPgkCount = Math.min(
+      clampedSoal,
+      Math.max(0, Math.round(Number(jumlahSoalPGK) || 0))
+    );
     const tokens = kunciText.toUpperCase().split(/[\s,]+/).filter(Boolean);
     const kunciMap: Record<string, QuestionKey> = {};
 
+    const parsedAnswersList: string[][] = [];
+    const isPgkFlags: boolean[] = [];
+
     for (let i = 0; i < clampedSoal; i++) {
-      const raw = (tokens[i] || 'A').replace(/[^A-E]/g, '');
+      const raw = (tokens[i] || '').replace(/[^A-E]/g, '');
       const answers = Array.from(new Set(raw.split('')));
-      const isPgk = answers.length > 1;
+      parsedAnswersList.push(answers);
+      isPgkFlags.push(answers.length > 1);
+    }
+
+    // Jika guru mengisi form Jumlah Soal PGK > jumlah kunci multi-huruf yang diketik,
+    // tandai sisa soal PGK pada nomor-nomor akhir ujian agar jumlah soal PGK & total bobot 100 tetap akurat
+    let currentPgkCount = isPgkFlags.filter(Boolean).length;
+    if (currentPgkCount < clampedPgkCount) {
+      for (let i = clampedSoal - 1; i >= 0 && currentPgkCount < clampedPgkCount; i--) {
+        if (!isPgkFlags[i]) {
+          isPgkFlags[i] = true;
+          if (parsedAnswersList[i].length === 0) {
+            parsedAnswersList[i] = ['A', 'C'];
+          }
+          currentPgkCount++;
+        }
+      }
+    }
+
+    const safeWeightMC = Math.max(0.05, Number(bobotPG) || 3);
+    const safeWeightPGK = Math.max(0.05, Number(bobotPGK) || 8);
+
+    for (let i = 0; i < clampedSoal; i++) {
+      const isPgk = isPgkFlags[i];
+      const ans =
+        parsedAnswersList[i].length > 0
+          ? parsedAnswersList[i]
+          : isPgk
+          ? ['A', 'C']
+          : ['A'];
       kunciMap[String(i + 1)] = {
         type: isPgk ? 'PGK' : 'PG',
-        answers: answers.length > 0 ? answers : ['A'],
-        weight: isPgk ? Math.max(1, Number(bobotPGK) || 6) : Math.max(1, Number(bobotPG) || 2),
+        answers: ans,
+        weight: isPgk ? safeWeightPGK : safeWeightMC,
       };
     }
 
@@ -1398,6 +1476,31 @@ export default function App() {
     setKelasGuru(targetKelas);
     setIsCustomGuruKelas(false);
 
+    // Hitung ulang otomatis hasil scan yang sudah ada untuk ujian ini dengan bobot baru
+    let touchedBundles = false;
+    for (const [bId, bundle] of resultBundlesRef.current.entries()) {
+      if (bundle.examId === examDocId && bundle.hasilMap) {
+        const nextHasilMap: Record<string, StoredStudentResult> = {};
+        for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
+          const recalc = recalculateResultWithManualAnswers(
+            { ...res, previewImage: '' },
+            res.detailJawaban || {},
+            newExamObj
+          );
+          const { previewImage: _omit, ...stored } = recalc;
+          void _omit;
+          nextHasilMap[pKey] = stored;
+        }
+        bundle.hasilMap = nextHasilMap;
+        pendingBundleIdsRef.current.add(bId);
+        touchedBundles = true;
+      }
+    }
+    if (touchedBundles) {
+      rebuildResultsFromBundles();
+      flushPendingResultBundles();
+    }
+
     setDoc(doc(db, 'exams', examDocId), {
       schoolId: SCHOOL_ID,
       ownerId: activeOwnerId,
@@ -1412,8 +1515,13 @@ export default function App() {
       handleFirestoreError(error, OperationType.CREATE, 'exams');
     });
 
+    const finalPgkCount = isPgkFlags.filter(Boolean).length;
+    const finalMcCount = clampedSoal - finalPgkCount;
+    const pctMc = Number((finalMcCount * safeWeightMC).toFixed(1));
+    const pctPgk = Number((finalPgkCount * safeWeightPGK).toFixed(1));
+    const totalPct = Number((pctMc + pctPgk).toFixed(1));
     showNotification(
-      `Kunci ${cleanMapel} (${targetKelas} · ${clampedSoal} soal aktif) tersimpan!`
+      `Kunci ${cleanMapel} (${targetKelas} · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%) tersimpan!`
     );
   }
 
@@ -1907,6 +2015,8 @@ export default function App() {
             onChangeNamaUjian={setNamaUjian}
             jumlahSoal={jumlahSoal}
             onChangeJumlahSoal={setJumlahSoal}
+            jumlahSoalPGK={jumlahSoalPGK}
+            onChangeJumlahSoalPGK={setJumlahSoalPGK}
             bobotPG={bobotPG}
             onChangeBobotPG={setBobotPG}
             bobotPGK={bobotPGK}

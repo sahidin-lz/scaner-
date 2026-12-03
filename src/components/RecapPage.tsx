@@ -11,7 +11,7 @@ import {
   CheckSquare,
 } from 'lucide-react';
 import { Exam, Student, generateTwoInOneLJKPdf } from '../lib/ljkGenerator';
-import { ScanResult } from '../lib/omrCameraEngine';
+import { ScanResult, evaluateHumanisQuestion } from '../lib/omrCameraEngine';
 import { exportResultsToExcel } from '../lib/excelHelper';
 
 interface ClassSummaryRow {
@@ -1006,13 +1006,15 @@ export default function RecapPage({
                   </div>
                 )}
 
-                {/* Rincian Jawaban Per Nomor Soal */}
+                {/* Rincian Jawaban Per Nomor Soal (Penilaian Humanis MC & MA) */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-bold text-slate-800">
                       Perbandingan Jawaban Siswa vs Kunci (1–{inspectedExam.jumlahSoal})
                     </span>
-                    <span className="text-slate-500">Kertas Default 40 Soal</span>
+                    <span className="text-emerald-700 font-semibold text-[11px]">
+                      Penilaian Humanis MC &amp; MA
+                    </span>
                   </div>
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-64 overflow-y-auto text-xs font-mono pr-1">
                     {Array.from({ length: inspectedExam.jumlahSoal }, (_, idx) => {
@@ -1020,26 +1022,44 @@ export default function RecapPage({
                       const studentAns = inspectedResult.detailJawaban?.[qNo] || '-';
                       const keyObj = inspectedExam.kunciJawaban[qNo];
                       const keyStr = keyObj ? keyObj.answers.join('') : '-';
-                      const isCorrect = studentAns === keyStr;
+                      const evalRes = evaluateHumanisQuestion(keyObj, studentAns);
+                      const isMa =
+                        keyObj?.type === 'PGK' || (keyObj?.answers.length ?? 0) > 1;
+                      const isCorrect = evalRes.status === 'benar';
+                      const isPartial = evalRes.status === 'parsial';
+                      const isEmpty = evalRes.status === 'kosong';
                       const isDoubt = studentAns === 'DOBEL';
 
                       return (
                         <div
                           key={qNo}
                           className={`p-2 rounded-lg border flex flex-col justify-between ${
-                            isDoubt
-                              ? 'bg-amber-50 border-amber-300 text-amber-900'
-                              : isCorrect
+                            isCorrect
                               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : isPartial
+                              ? 'bg-teal-50 border-teal-300 text-teal-900'
+                              : isDoubt
+                              ? 'bg-amber-50 border-amber-300 text-amber-900'
+                              : isEmpty
+                              ? 'bg-slate-50 border-slate-200 text-slate-700'
                               : 'bg-red-50 border-red-200 text-red-900'
                           }`}
                         >
-                          <div className="flex items-center justify-between text-[10px] opacity-75">
-                            <span>
-                              No.{qNo.padStart(2, '0')}
-                              {keyObj?.type === 'PGK' ? '*' : ''}
+                          <div className="flex items-center justify-between text-[10px] opacity-85">
+                            <span className="font-bold">
+                              No.{qNo.padStart(2, '0')} {isMa ? '[MA]' : '[MC]'}
                             </span>
-                            <span>{isCorrect ? 'Benar' : isDoubt ? 'Dobel' : 'Salah'}</span>
+                            <span>
+                              {isCorrect
+                                ? `Benar (+${evalRes.poin})`
+                                : isPartial
+                                ? `Parsial (+${evalRes.poin})`
+                                : isEmpty
+                                ? 'Kosong'
+                                : isDoubt
+                                ? 'Dobel'
+                                : 'Salah'}
+                            </span>
                           </div>
                           <div className="flex items-baseline justify-between mt-1">
                             <span className="font-bold text-xs">{studentAns}</span>

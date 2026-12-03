@@ -20,6 +20,7 @@ import {
   parseQrIdentityJson,
   resolveStudentFromQrPayload,
   recalculateResultWithManualAnswers,
+  evaluateHumanisQuestion,
   ScanResult,
   OmrSensitivity,
   QrIdentityPayload,
@@ -892,9 +893,10 @@ export default function CameraScanner({
     const activeEx =
       (lastResult.examId && exams.find((e) => e.id === lastResult.examId)) || exam;
     const qKey = activeEx.kunciJawaban[qNo];
+    const isMa = qKey?.type === 'PGK' || (qKey?.answers.length ?? 0) > 1;
     let nextAns = chosenOpt;
 
-    if (qKey?.type === 'PGK' && chosenOpt !== '-') {
+    if (isMa && chosenOpt !== '-') {
       const current = (lastResult.detailJawaban[qNo] || '').replace(/[^A-E]/g, '');
       if (current.includes(chosenOpt)) {
         nextAns = current.replace(chosenOpt, '') || '-';
@@ -908,7 +910,7 @@ export default function CameraScanner({
       [qNo]: nextAns,
     };
     setLastResult(recalculateResultWithManualAnswers(lastResult, updatedMap, activeEx));
-    if (qKey?.type !== 'PGK') {
+    if (!isMa) {
       setEditingQuestionNo(null);
     }
   }
@@ -1424,21 +1426,27 @@ export default function CameraScanner({
                 </div>
               )}
 
-              {/* Fitur Tap-to-Correct */}
+              {/* Fitur Tap-to-Correct dengan Indikator Penilaian Humanis MC & MA */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
                   <span className="font-semibold text-slate-800">
                     Ketuk Nomor untuk Koreksi Manual (1–{activeGradingExam.jumlahSoal})
                   </span>
-                  <span className="text-slate-500 font-mono tabular-nums">
-                    {lastResult.statusRagu ? 'Cek Jawaban Ragu' : 'Terbaca Valid'}
+                  <span className="text-emerald-700 font-semibold">
+                    Penilaian Humanis MC &amp; MA Aktif
                   </span>
                 </div>
 
                 {editingQuestionNo && (
                   <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-bold text-blue-950">
-                      No.{editingQuestionNo.padStart(2, '0')} (Kunci:{' '}
+                      No.{editingQuestionNo.padStart(2, '0')}{' '}
+                      {(activeGradingExam.kunciJawaban[editingQuestionNo]?.type === 'PGK' ||
+                        (activeGradingExam.kunciJawaban[editingQuestionNo]?.answers.length ?? 0) >
+                          1)
+                        ? '[MA · Pilihan Ganda Kompleks]'
+                        : '[MC · Pilihan Ganda]'}{' '}
+                      (Kunci:{' '}
                       {activeGradingExam.kunciJawaban[editingQuestionNo]?.answers.join('') ||
                         '-'}
                       ):
@@ -1485,10 +1493,13 @@ export default function CameraScanner({
                     const qNo = String(i + 1);
                     const ans = lastResult.detailJawaban[qNo] || '-';
                     const keyObj = activeGradingExam.kunciJawaban[qNo];
-                    const expected = keyObj ? keyObj.answers.join('') : '-';
-                    const isExact = ans === expected;
+                    const evalRes = evaluateHumanisQuestion(keyObj, ans);
+                    const isMa =
+                      keyObj?.type === 'PGK' || (keyObj?.answers.length ?? 0) > 1;
+                    const isExact = evalRes.status === 'benar';
+                    const isPartial = evalRes.status === 'parsial';
                     const isDoubt = ans === 'DOBEL';
-                    const isEmpty = ans === '-';
+                    const isEmpty = evalRes.status === 'kosong';
                     const isActiveEdit = editingQuestionNo === qNo;
 
                     return (
@@ -1499,20 +1510,30 @@ export default function CameraScanner({
                           setAutoSavePaused(true);
                           setEditingQuestionNo((prev) => (prev === qNo ? null : qNo));
                         }}
+                        title={
+                          isPartial
+                            ? `No.${qNo} (${isMa ? 'MA' : 'MC'}) — Parsial Humanis +${evalRes.poin}/${keyObj?.weight ?? 0} poin (Kunci: ${keyObj?.answers.join('') || '-'})`
+                            : `No.${qNo} (${isMa ? 'MA' : 'MC'}) — Kunci: ${keyObj?.answers.join('') || '-'}`
+                        }
                         className={`px-1.5 py-1.5 rounded-lg border text-left flex items-center justify-between gap-1 transition-colors cursor-pointer ${
                           isActiveEdit
                             ? 'ring-2 ring-blue-600 bg-blue-50 border-blue-500 text-blue-950'
-                            : isDoubt
-                            ? 'bg-amber-50 border-amber-300 text-amber-900'
                             : isExact
                             ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            : isPartial
+                            ? 'bg-teal-50 border-teal-300 text-teal-900'
+                            : isDoubt
+                            ? 'bg-amber-50 border-amber-300 text-amber-900'
                             : isEmpty
                             ? 'bg-slate-50 border-slate-200 text-slate-600'
                             : 'bg-red-50 border-red-200 text-red-900'
                         }`}
                       >
-                        <span className="text-slate-500 text-[10px]">
+                        <span className="text-slate-500 text-[10px] inline-flex items-center gap-0.5">
                           {qNo.padStart(2, '0')}
+                          {isMa && (
+                            <span className="text-[8px] font-bold text-blue-600">MA</span>
+                          )}
                         </span>
                         <span className="font-bold truncate">{ans}</span>
                       </button>

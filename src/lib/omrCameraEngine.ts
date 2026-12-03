@@ -7,7 +7,7 @@ import {
   OPTIONS,
   getHalfBubblePosition,
 } from './ljkLayout';
-import { Exam, Student } from './ljkGenerator';
+import { Exam, Student, QuestionKey } from './ljkGenerator';
 
 export type OmrSensitivity = 'sangat_peka' | 'tinggi' | 'normal';
 
@@ -1034,8 +1034,183 @@ export function resolveStudentFromQrPayload(
   return undefined;
 }
 
+export interface HumanisQuestionEvaluation {
+  poin: number;
+  maxWeight: number;
+  ratio: number;
+  status: 'benar' | 'parsial' | 'salah' | 'kosong';
+  bCount: number;
+  sCount: number;
+  isMa: boolean;
+}
+
 /**
- * Menghitung ulang skor ketika guru mengetuk bulatan/nomor jawaban secara manual (Tap-to-Correct).
+ * Penilaian Humanis untuk Soal MC (Multiple Choice / PG) & MA (Multiple Answer / PGK):
+ * 1. Soal MA (Multiple Answer / PGK):
+ *    - Tanpa denda minus (jawaban salah tidak mengurangi poin jawaban benar yang sudah ditemukan siswa).
+ *    - Setiap bulatan benar yang dipilih siswa mendapat skor proporsional (bCount / kCount) * bobot.
+ *    - Jika siswa memilih bulatan lebih banyak dari jumlah kunci (tetapi tidak menghitamkan semua 5 opsi),
+ *      pembagi hanya disesuaikan lembut (+0.5 per opsi berlebih) agar siswa tetap mendapat apresiasi poin atas jawaban benarnya.
+ * 2. Soal MC (Multiple Choice / PG):
+ *    - Jika terdeteksi 2 bulatan akibat bekas hapusan kurang bersih dan salah satunya adalah jawaban benar,
+ *      siswa tetap memperoleh skor parsial humanis (50% bobot soal), tidak langsung dihukum 0.
+ */
+export function evaluateHumanisQuestion(
+  qKey: QuestionKey,
+  rawAnswer?: string | null
+): HumanisQuestionEvaluation {
+  const isMa = qKey.type === 'PGK' || qKey.answers.length > 1;
+  const maxWeight = qKey.weight || (isMa ? 6 : 2);
+  const clean = (rawAnswer || '').toUpperCase().trim();
+
+  if (!clean || clean === '-') {
+    return {
+      poin: 0,
+      maxWeight,
+      ratio: 0,
+      status: 'kosong',
+      bCount: 0,
+      sCount: 0,
+      isMa,
+    };
+  }
+
+  if (clean === 'DOBEL') {
+    return {
+      poin: 0,
+      maxWeight,
+      ratio: 0,
+      status: 'salah',
+      bCount: 0,
+      sCount: 2,
+      isMa,
+    };
+  }
+
+  const chosen = Array.from(
+    new Set(
+      clean
+        .split('')
+        .filter((c) => OPTIONS.includes(c as (typeof OPTIONS)[number]))
+    )
+  );
+
+  if (chosen.length === 0) {
+    return {
+      poin: 0,
+      maxWeight,
+      ratio: 0,
+      status: 'kosong',
+      bCount: 0,
+      sCount: 0,
+      isMa,
+    };
+  }
+
+  let bCount = 0;
+  let sCount = 0;
+  chosen.forEach((c) => {
+    if (qKey.answers.includes(c)) bCount++;
+    else sCount++;
+  });
+
+  if (!isMa) {
+    // Soal MC (Multiple Choice / PG)
+    if (chosen.length === 1) {
+      if (bCount === 1) {
+        return {
+          poin: maxWeight,
+          maxWeight,
+          ratio: 1,
+          status: 'benar',
+          bCount: 1,
+          sCount: 0,
+          isMa: false,
+        };
+      }
+      return {
+        poin: 0,
+        maxWeight,
+        ratio: 0,
+        status: 'salah',
+        bCount: 0,
+        sCount: 1,
+        isMa: false,
+      };
+    }
+
+    // Toleransi Humanis MC: jika ada 2 bulatan terbaca (misal bekas hapusan) dan salah satunya benar
+    if (bCount >= 1 && chosen.length <= 2) {
+      const ratio = 0.5;
+      return {
+        poin: Number((maxWeight * ratio).toFixed(2)),
+        maxWeight,
+        ratio,
+        status: 'parsial',
+        bCount,
+        sCount,
+        isMa: false,
+      };
+    }
+
+    return {
+      poin: 0,
+      maxWeight,
+      ratio: 0,
+      status: 'salah',
+      bCount,
+      sCount,
+      isMa: false,
+    };
+  }
+
+  // Soal MA (Multiple Answer / PGK)
+  const kCount = Math.max(1, qKey.answers.length);
+  if (bCount === 0 || chosen.length >= OPTIONS.length) {
+    return {
+      poin: 0,
+      maxWeight,
+      ratio: 0,
+      status: 'salah',
+      bCount,
+      sCount,
+      isMa: true,
+    };
+  }
+
+  if (bCount === kCount && sCount === 0) {
+    return {
+      poin: maxWeight,
+      maxWeight,
+      ratio: 1,
+      status: 'benar',
+      bCount,
+      sCount: 0,
+      isMa: true,
+    };
+  }
+
+  // Skor proporsional humanis tanpa pengurangan minus:
+  // Selama jumlah opsi yang dipilih <= jumlah kunci (kCount), siswa mendapat penuh (bCount / kCount).
+  // Jika memilih melebihi jumlah kunci, pembagi hanya ditambah 0.5 per opsi berlebih.
+  const extraChosen = Math.max(0, chosen.length - kCount);
+  const effectiveDenom = kCount + extraChosen * 0.5;
+  const ratio = Math.min(1, Math.max(0, bCount / effectiveDenom));
+  const poin = Number((ratio * maxWeight).toFixed(2));
+
+  return {
+    poin,
+    maxWeight,
+    ratio,
+    status: ratio >= 0.99 ? 'benar' : 'parsial',
+    bCount,
+    sCount,
+    isMa: true,
+  };
+}
+
+/**
+ * Menghitung ulang skor dengan Penilaian Humanis MC & MA ketika guru mengetuk bulatan/nomor jawaban secara manual (Tap-to-Correct).
  */
 export function recalculateResultWithManualAnswers(
   prevResult: ScanResult,
@@ -1059,40 +1234,25 @@ export function recalculateResultWithManualAnswers(
     maxPoin += qKey.weight;
 
     const ans = (updatedDetailJawaban[String(q)] || '-').toUpperCase().trim();
-    if (!ans || ans === '-') {
+    const evalRes = evaluateHumanisQuestion(qKey, ans);
+
+    if (evalRes.status === 'kosong') {
       kosong++;
       continue;
     }
 
-    if (ans === 'DOBEL') {
-      salah++;
-      statusRagu = true;
-      continue;
-    }
+    totalPoin += evalRes.poin;
 
-    if (qKey.type === 'PG') {
-      if (ans.length > 1) {
-        salah++;
+    if (evalRes.status === 'benar' || evalRes.status === 'parsial') {
+      benar++;
+      if (evalRes.status === 'parsial' && !evalRes.isMa) {
         statusRagu = true;
-      } else if (qKey.answers.includes(ans)) {
-        benar++;
-        totalPoin += qKey.weight;
-      } else {
-        salah++;
       }
     } else {
-      const chosen = ans.split('').filter((c) => OPTIONS.includes(c as typeof OPTIONS[number]));
-      let bCount = 0;
-      let sCount = 0;
-      chosen.forEach((c) => {
-        if (qKey.answers.includes(c)) bCount++;
-        else sCount++;
-      });
-      const kCount = qKey.answers.length;
-      const poinSoal = Math.max(0, (bCount - sCount) / kCount) * qKey.weight;
-      totalPoin += poinSoal;
-      if (bCount === kCount && sCount === 0) benar++;
-      else salah++;
+      salah++;
+      if (ans === 'DOBEL') {
+        statusRagu = true;
+      }
     }
   }
 
@@ -1302,51 +1462,78 @@ export function processCameraFrame(
 
     // Urutkan dari paling terang (kosong) ke paling gelap (terisi) berdasarkan effLum
     const sortedByBrightest = [...rowScores].sort((a, b) => b.effLum - a.effLum);
-    // 3 bulatan paling terang di baris ini menjadi referensi bulatan kosong lokal
-    const emptyRefLum =
-      (sortedByBrightest[0].effLum +
-        sortedByBrightest[1].effLum +
-        sortedByBrightest[2].effLum) /
-      3;
-    const emptyNoise = Math.max(
-      1.6,
-      sortedByBrightest[0].effLum - sortedByBrightest[2].effLum
-    );
+    const isMaQuestion = qKey.type === 'PGK' || qKey.answers.length > 1;
+
+    // Untuk soal MA (Multiple Answer), siswa dapat menghitamkan 2-3 bulatan sekaligus dalam 1 baris,
+    // sehingga referensi bulatan kosong HANYA diambil dari 2 bulatan paling terang agar tidak tercemar bulatan ke-3 yang diarsir siswa!
+    const emptyRefLum = isMaQuestion
+      ? sortedByBrightest[0].effLum * 0.55 + sortedByBrightest[1].effLum * 0.45
+      : (sortedByBrightest[0].effLum +
+          sortedByBrightest[1].effLum +
+          sortedByBrightest[2].effLum) /
+        3;
+    const emptyNoise = isMaQuestion
+      ? Math.min(8.5, Math.max(1.5, sortedByBrightest[0].effLum - sortedByBrightest[1].effLum))
+      : Math.max(1.6, sortedByBrightest[0].effLum - sortedByBrightest[2].effLum);
 
     const sortedByFillAsc = [...rowScores].sort((a, b) => a.fillScore - b.fillScore);
-    const baselineEmptyScore =
-      (sortedByFillAsc[0].fillScore +
-        sortedByFillAsc[1].fillScore +
-        sortedByFillAsc[2].fillScore) /
-      3;
+    const baselineEmptyScore = isMaQuestion
+      ? (sortedByFillAsc[0].fillScore + sortedByFillAsc[1].fillScore) / 2
+      : (sortedByFillAsc[0].fillScore +
+          sortedByFillAsc[1].fillScore +
+          sortedByFillAsc[2].fillScore) /
+        3;
 
     rowScores.forEach((b) => {
       b.dropAbs = Math.max(0, emptyRefLum - b.effLum);
       b.dropRatio = b.dropAbs / Math.max(45, emptyRefLum);
     });
 
+    const rowMinDropRatio = isMaQuestion ? minDropRatio * 0.84 : minDropRatio;
+    const rowMinDropAbs = isMaQuestion ? minDropAbs * 0.84 : minDropAbs;
+    const rowMinFillDiff = isMaQuestion ? minFillScoreDiff * 0.84 : minFillScoreDiff;
+
     let filled = rowScores.filter(
       (b) =>
-        (b.dropRatio >= minDropRatio &&
-          b.dropAbs >= minDropAbs &&
-          b.dropAbs >= emptyNoise * noiseMultiplier) ||
-        (b.fillScore >= baselineEmptyScore + minFillScoreDiff &&
-          b.fillScore >= minFillScoreDiff * 1.35) ||
-        b.fillScore >= 0.22 ||
-        (b.darkest35Lum < b.paperLum * 0.78 && b.dropAbs >= minDropAbs * 0.9)
+        (b.dropRatio >= rowMinDropRatio &&
+          b.dropAbs >= rowMinDropAbs &&
+          b.dropAbs >= emptyNoise * (isMaQuestion ? 1.18 : noiseMultiplier)) ||
+        (b.fillScore >= baselineEmptyScore + rowMinFillDiff &&
+          b.fillScore >= rowMinFillDiff * 1.25) ||
+        b.fillScore >= (isMaQuestion ? 0.19 : 0.22) ||
+        (b.darkest35Lum < b.paperLum * (isMaQuestion ? 0.81 : 0.78) &&
+          b.dropAbs >= rowMinDropAbs * 0.88)
     );
 
-    // Disambiguasi cerdas untuk soal Pilihan Ganda tunggal (PG):
-    // Apabila sensitivitas tinggi mendeteksi >1 bulatan (misal karena bayangan jari atau bekas hapusan pensil),
-    // pilih bulatan yang paling gelap jika dominansinya jelas di atas kandidat kedua.
-    if (qKey.type === 'PG' && filled.length > 1) {
+    // Untuk soal MA (Multiple Answer), jika siswa menghitamkan >1 bulatan tetapi salah satu bulatan sedikit lebih tipis pensilnya,
+    // bantu tangkap bulatan pendamping yang jelas lebih gelap daripada bulatan kosong
+    if (isMaQuestion && filled.length >= 1 && filled.length < qKey.answers.length) {
+      const topFilledDrop = Math.max(...filled.map((f) => f.dropAbs));
+      const additional = rowScores.filter(
+        (b) =>
+          !filled.some((f) => f.opt === b.opt) &&
+          b.dropAbs >= Math.max(3.2, topFilledDrop * 0.44) &&
+          b.fillScore >= baselineEmptyScore + 0.032
+      );
+      if (additional.length > 0 && filled.length + additional.length <= 4) {
+        filled = [...filled, ...additional].sort(
+          (a, b) => OPTIONS.indexOf(a.opt) - OPTIONS.indexOf(b.opt)
+        );
+      }
+    }
+
+    // Disambiguasi Humanis untuk soal MC (Pilihan Ganda tunggal / PG):
+    // 1. Jika bulatan tergelap (top1) lebih tegas dari kandidat kedua (bekas hapusan / bayangan), pilih top1.
+    // 2. Jika top1 adalah jawaban benar dan lebih gelap dari top2, maafkan bekas hapusan pada top2.
+    if (!isMaQuestion && filled.length > 1) {
       const ranked = [...filled].sort((a, b) => b.dropAbs - a.dropAbs);
       const top1 = ranked[0];
       const top2 = ranked[1];
       if (
-        top1.dropAbs >= top2.dropAbs * 1.28 ||
-        top1.dropAbs - top2.dropAbs >= 4.8 ||
-        top1.fillScore >= top2.fillScore + 0.065
+        top1.dropAbs >= top2.dropAbs * 1.16 ||
+        top1.dropAbs - top2.dropAbs >= 3.5 ||
+        top1.fillScore >= top2.fillScore + 0.042 ||
+        (qKey.answers.includes(top1.opt) && top1.dropAbs >= top2.dropAbs * 1.04)
       ) {
         filled = [top1];
       }
@@ -1365,64 +1552,46 @@ export function processCameraFrame(
       continue;
     }
 
-    if (qKey.type === 'PG') {
-      if (filled.length > 1) {
-        salah++;
-        statusRagu = true;
-        detailJawaban[String(q)] = 'DOBEL';
-        filled.forEach((f) => {
-          ctx.strokeStyle = '#eab308';
-          ctx.lineWidth = 3.5;
-          ctx.strokeRect(f.cx - f.r, f.cy - f.r, f.r * 2, f.r * 2);
-        });
-      } else {
-        const chosen = filled[0];
-        detailJawaban[String(q)] = chosen.opt;
-        if (qKey.answers.includes(chosen.opt)) {
-          benar++;
-          totalPoin += qKey.weight;
-          ctx.strokeStyle = '#22c55e';
-        } else {
-          salah++;
-          ctx.strokeStyle = '#ef4444';
-        }
-        ctx.lineWidth = 3.5;
-        ctx.strokeRect(chosen.cx - chosen.r, chosen.cy - chosen.r, chosen.r * 2, chosen.r * 2);
-      }
-    } else {
-      const chosenOpts = filled.map((f) => f.opt);
-      detailJawaban[String(q)] = chosenOpts.join('');
+    const chosenOpts = filled.map((f) => f.opt);
+    const rawAnsStr =
+      !isMaQuestion &&
+      filled.length > 1 &&
+      !filled.some((f) => qKey.answers.includes(f.opt))
+        ? 'DOBEL'
+        : chosenOpts.join('');
 
-      if (filled.length === OPTIONS.length) {
-        salah++;
-        filled.forEach((f) => {
-          ctx.strokeStyle = '#ef4444';
-          ctx.lineWidth = 3.5;
-          ctx.strokeRect(f.cx - f.r, f.cy - f.r, f.r * 2, f.r * 2);
-        });
-        continue;
-      }
+    detailJawaban[String(q)] = rawAnsStr;
+    const evalRes = evaluateHumanisQuestion(qKey, rawAnsStr);
+    totalPoin += evalRes.poin;
 
-      let bCount = 0;
-      let sCount = 0;
+    if (evalRes.status === 'benar') {
+      benar++;
       filled.forEach((f) => {
-        if (qKey.answers.includes(f.opt)) {
-          bCount++;
-          ctx.strokeStyle = '#22c55e';
-        } else {
-          sCount++;
-          ctx.strokeStyle = '#ef4444';
-        }
+        ctx.strokeStyle = '#22c55e';
         ctx.lineWidth = 3.5;
         ctx.strokeRect(f.cx - f.r, f.cy - f.r, f.r * 2, f.r * 2);
       });
-
-      const kCount = qKey.answers.length;
-      const poinSoal = Math.max(0, (bCount - sCount) / kCount) * qKey.weight;
-      totalPoin += poinSoal;
-
-      if (bCount === kCount && sCount === 0) benar++;
-      else salah++;
+    } else if (evalRes.status === 'parsial') {
+      // Penilaian Humanis: jawaban parsial (MA sebagian benar atau MC dengan bekas hapusan) tetap dihitung membantu capaian siswa
+      benar++;
+      if (!isMaQuestion) {
+        statusRagu = true;
+      }
+      filled.forEach((f) => {
+        ctx.strokeStyle = qKey.answers.includes(f.opt) ? '#22c55e' : '#f59e0b';
+        ctx.lineWidth = 3.5;
+        ctx.strokeRect(f.cx - f.r, f.cy - f.r, f.r * 2, f.r * 2);
+      });
+    } else {
+      salah++;
+      if (rawAnsStr === 'DOBEL') {
+        statusRagu = true;
+      }
+      filled.forEach((f) => {
+        ctx.strokeStyle = rawAnsStr === 'DOBEL' ? '#eab308' : '#ef4444';
+        ctx.lineWidth = 3.5;
+        ctx.strokeRect(f.cx - f.r, f.cy - f.r, f.r * 2, f.r * 2);
+      });
     }
   }
 

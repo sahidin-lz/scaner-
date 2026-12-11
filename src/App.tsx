@@ -39,6 +39,7 @@ import {
   QuestionKey,
 } from './lib/ljkGenerator';
 import { DEFAULT_LJK_CAPACITY } from './lib/ljkLayout';
+import { buildAsasGanjil62Exams } from './lib/asasGanjilPresets';
 import {
   ScanResult,
   recalculateResultWithManualAnswers,
@@ -700,6 +701,42 @@ export default function App() {
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'exams');
       showNotification('Gagal menyinkronkan ke Cloud Firebase. Periksa koneksi internet.', 'warning');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleGenerateAsasGanjil62Packages() {
+    setLoading(true);
+    try {
+      const presetExams = buildAsasGanjil62Exams();
+      const existingMap = new Map<string, Exam>(exams.map((e) => [e.id, e]));
+      const toCreate = presetExams.filter((ex) => !existingMap.has(ex.id));
+
+      if (toCreate.length === 0) {
+        showNotification('Seluruh 62 paket bank soal ASAS Ganjil 2026/2027 sudah lengkap tersedia!');
+        return;
+      }
+
+      const batch = writeBatch(db);
+      for (const ex of toCreate) {
+        const { id: cleanId, payload } = sanitizeExamForCloud(ex, activeOwnerId);
+        batch.set(doc(db, 'exams', cleanId), payload);
+      }
+      await batch.commit();
+
+      const merged = [...exams, ...toCreate];
+      setExams(merged);
+      saveCachedExams(merged);
+      if (!selectedExamId && merged[0]) {
+        setSelectedExamId(merged[0].id);
+      }
+      showNotification(
+        `Berhasil membuat ${toCreate.length} paket bank soal ASAS Ganjil 2026/2027 (Kelas Lengkap) ke Cloud Firebase! Total kini ${merged.length} paket.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'exams');
+      showNotification('Gagal membuat 62 paket ASAS ke Cloud Firebase. Coba lagi.', 'warning');
     } finally {
       setLoading(false);
     }
@@ -2687,6 +2724,7 @@ export default function App() {
             onExportExamsBackup={handleExportExamsBackup}
             onImportExamsBackup={handleImportExamsBackup}
             onForceSyncExamsToCloud={handleForceSyncExamsToCloud}
+            onGenerateAsasPreset62={handleGenerateAsasGanjil62Packages}
           />
         )}
 

@@ -82,6 +82,7 @@ interface Props {
   onExportExamsBackup?: () => void;
   onImportExamsBackup?: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
   onForceSyncExamsToCloud?: () => Promise<void>;
+  onGenerateAsasPreset62?: () => Promise<void>;
 }
 
 export default function ExamPage({
@@ -138,6 +139,7 @@ export default function ExamPage({
   onExportExamsBackup,
   onImportExamsBackup,
   onForceSyncExamsToCloud,
+  onGenerateAsasPreset62,
 }: Props) {
   // Modal membuat / mengedit paket ujian & upload kunci otomatis
   const [showKeyFormModal, setShowKeyFormModal] = useState(false);
@@ -848,6 +850,19 @@ export default function ExamPage({
             </span>
           </button>
 
+          {onGenerateAsasPreset62 && exams.length < 62 && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={onGenerateAsasPreset62}
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Buat langsung seluruh 62 paket bank soal ASAS Ganjil 2026/2027 sesuai nama kelas lengkap"
+            >
+              <CheckSquare className="w-3.5 h-3.5 shrink-0" />
+              <span>{loading ? 'Membuat 62 Paket...' : 'Buat 62 Paket ASAS'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -897,9 +912,21 @@ export default function ExamPage({
             Belum Ada Paket Ujian Tersimpan
           </p>
           <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-            Buat paket ujian baru, upload file Excel kunci jawaban LJK, atau pulihkan dari file Backup (.json).
+            Klik tombol di bawah untuk langsung membuat 62 Paket Bank Soal ASAS Ganjil 2026/2027 (Kelas Lengkap), buat paket baru, atau pulihkan dari Backup (.json).
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            {onGenerateAsasPreset62 && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={onGenerateAsasPreset62}
+                className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                <CheckSquare className="w-4 h-4" />
+                {loading ? 'Membuat 62 Paket...' : 'Buat Langsung 62 Paket ASAS 2026/2027'}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {

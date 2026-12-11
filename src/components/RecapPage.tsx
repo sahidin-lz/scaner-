@@ -11,7 +11,12 @@ import {
   CheckSquare,
 } from 'lucide-react';
 import { Exam, Student, generateTwoInOneLJKPdf } from '../lib/ljkGenerator';
-import { ScanResult, evaluateHumanisQuestion } from '../lib/omrCameraEngine';
+import { OPTIONS } from '../lib/ljkLayout';
+import {
+  ScanResult,
+  evaluateHumanisQuestion,
+  recalculateResultWithManualAnswers,
+} from '../lib/omrCameraEngine';
 import { exportResultsToExcel } from '../lib/excelHelper';
 
 interface ClassSummaryRow {
@@ -46,6 +51,7 @@ interface Props {
   inspectedResult: ScanResult | null;
   onSelectInspectedResult: (res: ScanResult | null) => void;
   inspectedExam: Exam | null;
+  onUpdateScanResult?: (updated: ScanResult) => Promise<void>;
   onDeleteResult: (id?: string) => Promise<void>;
   onClearAllResults?: () => Promise<void>;
   onGoToExamPage: () => void;
@@ -74,6 +80,7 @@ export default function RecapPage({
   inspectedResult,
   onSelectInspectedResult,
   inspectedExam,
+  onUpdateScanResult,
   onDeleteResult,
   onClearAllResults,
   onGoToExamPage,
@@ -82,6 +89,44 @@ export default function RecapPage({
 }: Props) {
   const [rekapSubTab, setRekapSubTab] = useState<'siswa' | 'kelas' | 'analisis'>('siswa');
   const [filterAngkatanRekap, setFilterAngkatanRekap] = useState<'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12'>('SEMUA');
+  const [editingRecapQuestionNo, setEditingRecapQuestionNo] = useState<string | null>(null);
+  const [savingRecapEdit, setSavingRecapEdit] = useState<boolean>(false);
+
+  async function handleEditSavedStudentAnswer(qNo: string, chosenOpt: string) {
+    if (!inspectedResult || !inspectedExam || !onUpdateScanResult) return;
+    const keyObj = inspectedExam.kunciJawaban[qNo];
+    const isMa = keyObj?.type === 'PGK' || (keyObj?.answers.length ?? 0) > 1;
+    let nextAns = chosenOpt;
+
+    if (isMa && chosenOpt !== '-') {
+      const curr = (inspectedResult.detailJawaban?.[qNo] || '').replace(/[^A-E]/g, '');
+      if (curr.includes(chosenOpt)) {
+        nextAns = curr.replace(chosenOpt, '') || '-';
+      } else {
+        nextAns = (curr + chosenOpt).split('').sort().join('');
+      }
+    }
+
+    const updatedMap = {
+      ...(inspectedResult.detailJawaban || {}),
+      [qNo]: nextAns,
+    };
+    const recalculated = recalculateResultWithManualAnswers(
+      inspectedResult,
+      updatedMap,
+      inspectedExam
+    );
+
+    setSavingRecapEdit(true);
+    try {
+      await onUpdateScanResult(recalculated);
+      if (!isMa) {
+        setEditingRecapQuestionNo(null);
+      }
+    } finally {
+      setSavingRecapEdit(false);
+    }
+  }
 
   const ANGKATAN_OPTIONS: Array<'Kelas 10' | 'Kelas 11' | 'Kelas 12'> = [
     'Kelas 10',
@@ -1074,16 +1119,66 @@ export default function RecapPage({
                   </div>
                 )}
 
-                {/* Rincian Jawaban Per Nomor Soal (Penilaian Humanis MC & MA) */}
+                {/* Rincian Jawaban Per Nomor Soal (Penilaian Humanis MC & MA · Klik Nomor untuk Edit Jawaban) */}
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
                     <span className="font-bold text-slate-800">
-                      Perbandingan Jawaban Siswa vs Kunci (1–{inspectedExam.jumlahSoal})
+                      Jawaban Siswa vs Kunci (1–{inspectedExam.jumlahSoal}) · Klik Nomor untuk Edit
                     </span>
                     <span className="text-emerald-700 font-semibold text-[11px]">
                       Penilaian Humanis MC &amp; MA
                     </span>
                   </div>
+
+                  {editingRecapQuestionNo && onUpdateScanResult && (
+                    <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-blue-950">
+                        Edit Jawaban No.{editingRecapQuestionNo.padStart(2, '0')} (Kunci:{' '}
+                        {inspectedExam.kunciJawaban[editingRecapQuestionNo]?.answers.join('') || '-'}):
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {OPTIONS.map((opt) => {
+                          const curr = inspectedResult.detailJawaban?.[editingRecapQuestionNo] || '-';
+                          const isChosen = curr.includes(opt);
+                          return (
+                            <button
+                              key={opt}
+                              type="button"
+                              disabled={savingRecapEdit}
+                              onClick={() =>
+                                handleEditSavedStudentAnswer(editingRecapQuestionNo, opt)
+                              }
+                              className={`w-7 h-7 rounded-lg font-mono font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                                isChosen
+                                  ? 'bg-blue-600 text-white'
+                                  : 'bg-white border border-slate-300 text-slate-800 hover:bg-blue-100'
+                              }`}
+                            >
+                              {opt}
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          disabled={savingRecapEdit}
+                          onClick={() =>
+                            handleEditSavedStudentAnswer(editingRecapQuestionNo, '-')
+                          }
+                          className="px-2 h-7 rounded-lg bg-white border border-slate-300 text-slate-600 font-semibold cursor-pointer"
+                        >
+                          Kosong
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingRecapQuestionNo(null)}
+                          className="px-2 h-7 rounded-lg bg-slate-900 text-white font-semibold cursor-pointer"
+                        >
+                          OK
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-64 overflow-y-auto text-xs font-mono pr-1">
                     {Array.from({ length: inspectedExam.jumlahSoal }, (_, idx) => {
                       const qNo = String(idx + 1);
@@ -1097,23 +1192,33 @@ export default function RecapPage({
                       const isPartial = evalRes.status === 'parsial';
                       const isEmpty = evalRes.status === 'kosong';
                       const isDoubt = studentAns === 'DOBEL';
+                      const isActiveEdit = editingRecapQuestionNo === qNo;
 
                       return (
-                        <div
+                        <button
                           key={qNo}
-                          className={`p-2 rounded-lg border flex flex-col justify-between ${
-                            isCorrect
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          type="button"
+                          onClick={() => {
+                            if (onUpdateScanResult) {
+                              setEditingRecapQuestionNo((prev) => (prev === qNo ? null : qNo));
+                            }
+                          }}
+                          title="Klik untuk mengedit jawaban siswa pada nomor ini"
+                          className={`p-2 rounded-lg border flex flex-col justify-between text-left transition-all cursor-pointer ${
+                            isActiveEdit
+                              ? 'ring-2 ring-blue-600 bg-blue-50 border-blue-500 text-blue-950'
+                              : isCorrect
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900 hover:border-emerald-400'
                               : isPartial
-                              ? 'bg-teal-50 border-teal-300 text-teal-900'
+                              ? 'bg-teal-50 border-teal-300 text-teal-900 hover:border-teal-500'
                               : isDoubt
-                              ? 'bg-amber-50 border-amber-300 text-amber-900'
+                              ? 'bg-amber-50 border-amber-300 text-amber-900 hover:border-amber-500'
                               : isEmpty
-                              ? 'bg-slate-50 border-slate-200 text-slate-700'
-                              : 'bg-red-50 border-red-200 text-red-900'
+                              ? 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-400'
+                              : 'bg-red-50 border-red-200 text-red-900 hover:border-red-400'
                           }`}
                         >
-                          <div className="flex items-center justify-between text-[10px] opacity-85">
+                          <div className="flex items-center justify-between text-[10px] opacity-85 w-full">
                             <span className="font-bold">
                               No.{qNo.padStart(2, '0')} {isMa ? '[MA]' : '[MC]'}
                             </span>
@@ -1129,7 +1234,7 @@ export default function RecapPage({
                                 : 'Salah'}
                             </span>
                           </div>
-                          <div className="flex items-baseline justify-between mt-1">
+                          <div className="flex items-baseline justify-between mt-1 w-full">
                             <span className="font-bold text-xs">{studentAns}</span>
                             {!isCorrect && (
                               <span className="text-[10px] text-slate-600">
@@ -1137,7 +1242,7 @@ export default function RecapPage({
                               </span>
                             )}
                           </div>
-                        </div>
+                        </button>
                       );
                     })}
                   </div>

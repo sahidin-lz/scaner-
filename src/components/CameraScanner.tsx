@@ -534,10 +534,22 @@ export default function CameraScanner({
       if (!ctx) return;
       ctx.drawImage(rawFrameBackupRef.current, 0, 0);
       const cachedQr = liveQrCacheRef.current?.payload || null;
-      const reprocessed = processCameraFrame(workCanvas, exam, students, nextSens, exams, cachedQr);
+      const matchedExam =
+        (lastResult?.examId && exams.find((e) => e.id === lastResult.examId)) || exam;
+      const reprocessed = processCameraFrame(
+        workCanvas,
+        matchedExam,
+        students,
+        nextSens,
+        exams,
+        cachedQr
+      );
       setAutoSavePaused(true);
       setLastResult((prev) => ({
         ...reprocessed,
+        examId: prev?.examId || reprocessed.examId,
+        detectedExamId: prev?.detectedExamId || reprocessed.detectedExamId,
+        studentId: prev?.studentId || reprocessed.studentId,
         kelas: overrideKelas || reprocessed.kelas,
         presensi: overridePresensi || reprocessed.presensi,
         nama: overrideNama || reprocessed.nama,
@@ -545,7 +557,16 @@ export default function CameraScanner({
         qrRead: prev?.qrRead || reprocessed.qrRead,
       }));
     },
-    [exam, exams, overrideKelas, overrideMapel, overrideNama, overridePresensi, students]
+    [
+      exam,
+      exams,
+      lastResult?.examId,
+      overrideKelas,
+      overrideMapel,
+      overrideNama,
+      overridePresensi,
+      students,
+    ]
   );
 
   const handleCapture = useCallback(() => {
@@ -589,8 +610,8 @@ export default function CameraScanner({
       );
     }
 
-    canvas.width = 1050;
-    canvas.height = 742;
+    canvas.width = 1400;
+    canvas.height = 990;
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
     ctx.drawImage(video, startX, startY, cropW, cropH, 0, 0, canvas.width, canvas.height);
 
@@ -941,8 +962,8 @@ export default function CameraScanner({
 
     for (const angle of orientations) {
       const testCanvas = document.createElement('canvas');
-      testCanvas.width = 1050;
-      testCanvas.height = 742;
+      testCanvas.width = 1400;
+      testCanvas.height = 990;
       const tCtx = testCanvas.getContext('2d', { willReadFrequently: true })!;
 
       if (angle === 0) {
@@ -974,8 +995,8 @@ export default function CameraScanner({
       }
 
       const rawCopy = document.createElement('canvas');
-      rawCopy.width = 1050;
-      rawCopy.height = 742;
+      rawCopy.width = 1400;
+      rawCopy.height = 990;
       rawCopy.getContext('2d')?.drawImage(testCanvas, 0, 0);
 
       const candidate = processCameraFrame(
@@ -1388,31 +1409,21 @@ export default function CameraScanner({
 
             {/* Body Scrollable: Verifikasi Identitas + Sensitivitas + Foto LJK + Ketuk Nomor */}
             <div className="p-3.5 sm:p-4 overflow-y-auto space-y-3 flex-1">
-              {/* Kartu Identitas Siswa Terdeteksi Otomatis (Tanpa Perlu Input Manual) */}
-              <div className="p-3 bg-emerald-50/80 border border-emerald-200 rounded-xl space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="px-2 py-0.5 bg-emerald-600 text-white rounded-md text-[10px] font-bold inline-flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3 shrink-0" />
-                        {lastResult.qrRead
-                          ? 'Nama Siswa Terdeteksi Otomatis (QR LJK)'
-                          : 'Nama Siswa Terhubung Otomatis (Daftar Kelas)'}
-                      </span>
-                      <span className="text-[11px] font-bold text-emerald-950 font-mono">
-                        No. {overridePresensi} · {overrideKelas}
-                      </span>
-                    </div>
-                    <p className="text-sm sm:text-base font-bold text-slate-900 truncate mt-1">
-                      {overrideNama || lastResult.nama}
-                    </p>
-                  </div>
+              {/* Kartu Verifikasi Otomatis Nama, Kelas & Nilai Siswa Sebelum Disimpan */}
+              <div className="p-3 bg-emerald-50/90 border border-emerald-200 rounded-xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="px-2 py-0.5 bg-emerald-600 text-white rounded-md text-[10px] font-bold inline-flex items-center gap-1">
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    {lastResult.qrRead
+                      ? 'Otomatis Terdeteksi: Nama, Kelas & Nilai Siap Disimpan'
+                      : 'Terhubung Otomatis: Cek Nama, Kelas & Nilai Sebelum Simpan'}
+                  </span>
 
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={() => setAutoSaveEnabled((prev) => !prev)}
-                      className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                      className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
                         autoSaveEnabled
                           ? 'bg-blue-600 border-blue-600 text-white'
                           : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
@@ -1427,10 +1438,44 @@ export default function CameraScanner({
                         setAutoSavePaused(true);
                         setShowManualIdentityEdit((prev) => !prev);
                       }}
-                      className="px-2.5 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
+                      className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
                     >
                       {showManualIdentityEdit ? 'Tutup Edit' : 'Ganti Siswa'}
                     </button>
+                  </div>
+                </div>
+
+                {/* Ringkasan 3 Kolom Utama Sebelum Disimpan */}
+                <div className="grid grid-cols-12 gap-2">
+                  <div className="col-span-5 bg-white border border-emerald-200/80 rounded-lg px-2.5 py-2 min-w-0">
+                    <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-500">
+                      Nama Siswa
+                    </span>
+                    <p className="text-xs sm:text-sm font-bold text-slate-900 truncate mt-0.5">
+                      {overrideNama || lastResult.nama}
+                    </p>
+                  </div>
+                  <div className="col-span-4 bg-white border border-emerald-200/80 rounded-lg px-2.5 py-2 min-w-0">
+                    <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-500">
+                      Kelas · Presensi
+                    </span>
+                    <p className="text-xs sm:text-sm font-bold text-slate-900 truncate mt-0.5">
+                      {overrideKelas}
+                    </p>
+                    <span className="text-[10px] font-mono text-emerald-700 font-semibold">
+                      No. {overridePresensi}
+                    </span>
+                  </div>
+                  <div className="col-span-3 bg-slate-900 text-white rounded-lg px-2 py-2 text-center flex flex-col justify-center">
+                    <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                      Nilai
+                    </span>
+                    <span className="text-lg sm:text-xl font-bold font-mono tabular-nums text-emerald-400 leading-tight">
+                      {lastResult.skor}
+                    </span>
+                    <span className="text-[9px] font-mono text-slate-300">
+                      B:{lastResult.benar} S:{lastResult.salah}
+                    </span>
                   </div>
                 </div>
 
@@ -1719,7 +1764,7 @@ export default function CameraScanner({
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 {saving
                   ? 'Menyimpan...'
-                  : `Simpan (No.${overridePresensi} · ${overrideKelas}) & Lanjut`}
+                  : `Simpan Nilai (${lastResult.skor}) · No.${overridePresensi} ${overrideKelas}`}
               </button>
               <button
                 type="button"

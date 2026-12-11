@@ -21,7 +21,9 @@ import {
   Student,
   Subject,
   Exam,
+  QuestionKey,
 } from '../lib/ljkGenerator';
+import { OPTIONS } from '../lib/ljkLayout';
 import { analyzeWeightCombinationsFor100 } from '../lib/excelHelper';
 
 interface Props {
@@ -63,8 +65,9 @@ interface Props {
   guruPrintJumlahSiswa: number;
   onChangeGuruPrintJumlahSiswa: (v: number) => void;
   loading: boolean;
-  onUploadKeyExcel: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
+  onUploadKeyExcel: (e: React.ChangeEvent<HTMLInputElement>, targetExam?: Exam) => Promise<void>;
   onSaveExamManual: () => Promise<void>;
+  onUpdateExamKeys?: (updatedExam: Exam) => Promise<void>;
   onCloneExamToClasses?: (sourceExam: Exam, targetClasses: string[]) => Promise<void>;
   onDeleteExam: (id: string) => Promise<void>;
   onDownloadKeyTemplate: () => void;
@@ -117,6 +120,7 @@ export default function ExamPage({
   loading,
   onUploadKeyExcel,
   onSaveExamManual,
+  onUpdateExamKeys,
   onCloneExamToClasses,
   onDeleteExam,
   onDownloadKeyTemplate,
@@ -140,6 +144,13 @@ export default function ExamPage({
   const [printClassOverrideByExam, setPrintClassOverrideByExam] = useState<Record<string, string>>({});
   const [printMultiClassesByExam, setPrintMultiClassesByExam] = useState<Record<string, string[]>>({});
   const [autoLock100, setAutoLock100] = useState<boolean>(true);
+
+  // State Edit Kunci Jawaban Langsung per Nomor Soal (Modal 1 & Modal 2)
+  const [editingManagedKeyNo, setEditingManagedKeyNo] = useState<string | null>(null);
+  const [draftManagedKeys, setDraftManagedKeys] = useState<Record<string, QuestionKey> | null>(null);
+  const [hasUnsavedKeyEdits, setHasUnsavedKeyEdits] = useState<boolean>(false);
+  const [savingKeyEdits, setSavingKeyEdits] = useState<boolean>(false);
+  const [editingFormKeyNo, setEditingFormKeyNo] = useState<string | null>(null);
 
   // State Modal & Ceklis Download Identitas Semua Paket Ujian dalam PDF (untuk Map Soal)
   const [showMapIdentityModal, setShowMapIdentityModal] = useState<boolean>(false);
@@ -540,11 +551,139 @@ export default function ExamPage({
     setSelectedPrintAngkatan(detectAngkatanFromKelas(ex.kelas));
     setManagedExam(ex);
     setManageTab(initialTab);
+    setEditingManagedKeyNo(null);
+    setDraftManagedKeys(null);
+    setHasUnsavedKeyEdits(false);
   }
 
   // Pastikan managedExam selalu sinkron dengan state exams terbaru
   const activeManagedExam =
     (managedExam && exams.find((e) => e.id === managedExam.id)) || managedExam;
+
+  // Helper edit langsung per nomor kunci jawaban di Modal 1
+  const currentManagedKeyMap: Record<string, QuestionKey> = React.useMemo(() => {
+    if (draftManagedKeys) return draftManagedKeys;
+    return activeManagedExam?.kunciJawaban || {};
+  }, [activeManagedExam?.kunciJawaban, draftManagedKeys]);
+
+  function updateDraftKeyQuestion(
+    qNo: string,
+    updater: (curr: QuestionKey) => QuestionKey
+  ) {
+    if (!activeManagedExam) return;
+    const baseMap: Record<string, QuestionKey> = draftManagedKeys
+      ? { ...draftManagedKeys }
+      : { ...activeManagedExam.kunciJawaban };
+    const existing: QuestionKey = baseMap[qNo] || {
+      type: 'PG',
+      answers: ['A'],
+      weight: 2,
+    };
+    baseMap[qNo] = updater(existing);
+    setDraftManagedKeys(baseMap);
+    setHasUnsavedKeyEdits(true);
+  }
+
+  function handleToggleManagedKeyOption(qNo: string, opt: string) {
+    updateDraftKeyQuestion(qNo, (curr) => {
+      const isPgk = curr.type === 'PGK' || curr.answers.length > 1;
+      if (!isPgk) {
+        return { ...curr, type: 'PG', answers: [opt] };
+      }
+      const exists = curr.answers.includes(opt);
+      const nextAns = exists
+        ? curr.answers.filter((a) => a !== opt)
+        : [...curr.answers, opt].sort();
+      return {
+        ...curr,
+        type: 'PGK',
+        answers: nextAns.length > 0 ? nextAns : [opt],
+      };
+    });
+  }
+
+  function handleSwitchManagedKeyType(qNo: string, nextType: 'PG' | 'PGK') {
+    updateDraftKeyQuestion(qNo, (curr) => {
+      const nextAnswers =
+        nextType === 'PG'
+          ? [curr.answers[0] || 'A']
+          : curr.answers.length > 1
+          ? curr.answers
+          : [curr.answers[0] || 'A', curr.answers[0] === 'A' ? 'B' : 'A'].sort();
+      return {
+        ...curr,
+        type: nextType,
+        answers: nextAnswers,
+      };
+    });
+  }
+
+  function handleAutoBalanceDraftKeysTo100() {
+    if (!activeManagedExam) return;
+    const baseMap: Record<string, QuestionKey> = draftManagedKeys
+      ? { ...draftManagedKeys }
+      : { ...activeManagedExam.kunciJawaban };
+    const total = activeManagedExam.jumlahSoal;
+    let pgkCount = 0;
+    for (let i = 1; i <= total; i++) {
+      const k = baseMap[String(i)];
+      if (k && (k.type === 'PGK' || k.answers.length > 1)) pgkCount++;
+    }
+    const preset = analyzeWeightCombinationsFor100(total, pgkCount)[0];
+    if (!preset) return;
+    const nextMap: Record<string, QuestionKey> = {};
+    for (let i = 1; i <= total; i++) {
+      const qNo = String(i);
+      const curr = baseMap[qNo] || { type: 'PG' as const, answers: ['A'], weight: preset.bobotMC };
+      const isPgk = curr.type === 'PGK' || curr.answers.length > 1;
+      nextMap[qNo] = {
+        ...curr,
+        type: isPgk ? 'PGK' : 'PG',
+        weight: isPgk ? preset.bobotPGK : preset.bobotMC,
+      };
+    }
+    setDraftManagedKeys(nextMap);
+    setHasUnsavedKeyEdits(true);
+  }
+
+  async function handleSaveManagedKeyEdits() {
+    if (!activeManagedExam || !draftManagedKeys || !onUpdateExamKeys) return;
+    setSavingKeyEdits(true);
+    try {
+      await onUpdateExamKeys({
+        ...activeManagedExam,
+        kunciJawaban: draftManagedKeys,
+      });
+      setDraftManagedKeys(null);
+      setHasUnsavedKeyEdits(false);
+      setEditingManagedKeyNo(null);
+    } finally {
+      setSavingKeyEdits(false);
+    }
+  }
+
+  // Helper edit 1 nomor soal langsung di Modal 2 (sinkron otomatis ke kunciText)
+  function handleTapFormKeyOption(qIndex: number, opt: string, forceMulti = false) {
+    const tokens = kunciText.toUpperCase().split(/[\s,]+/).filter(Boolean);
+    while (tokens.length < safeTotalSoal) {
+      tokens.push('A');
+    }
+    const currRaw = (tokens[qIndex] || 'A').replace(/[^A-E]/g, '') || 'A';
+    const currLetters = Array.from(new Set(currRaw.split('')));
+    const isPgkSlot = forceMulti || currLetters.length > 1 || qIndex >= safeSoalMC;
+
+    let nextStr = opt;
+    if (isPgkSlot && (forceMulti || currLetters.length > 1)) {
+      if (currLetters.includes(opt)) {
+        const filtered = currLetters.filter((c) => c !== opt);
+        nextStr = filtered.length > 0 ? filtered.join('') : opt;
+      } else {
+        nextStr = [...currLetters, opt].sort().join('');
+      }
+    }
+    tokens[qIndex] = nextStr;
+    onChangeKunciText(tokens.slice(0, safeTotalSoal).join(' '));
+  }
 
   const filteredMapModalExams = React.useMemo(() => {
     return exams.filter((e) => {
@@ -1346,7 +1485,7 @@ export default function ExamPage({
               (() => {
                 const managedKeyList = Array.from(
                   { length: activeManagedExam.jumlahSoal },
-                  (_, idx) => activeManagedExam.kunciJawaban[String(idx + 1)]
+                  (_, idx) => currentManagedKeyMap[String(idx + 1)]
                 ).filter(Boolean);
                 const managedPgkList = managedKeyList.filter(
                   (k) => k.type === 'PGK' || k.answers.length > 1
@@ -1371,6 +1510,12 @@ export default function ExamPage({
                   managedTotalMax > 0
                     ? Number(((managedPgkSub / managedTotalMax) * 100).toFixed(1))
                     : 0;
+                const editingKeyObj = editingManagedKeyNo
+                  ? currentManagedKeyMap[editingManagedKeyNo]
+                  : null;
+                const editingIsPgk = Boolean(
+                  editingKeyObj && (editingKeyObj.type === 'PGK' || editingKeyObj.answers.length > 1)
+                );
 
                 return (
                   <div className="space-y-3">
@@ -1384,7 +1529,7 @@ export default function ExamPage({
                           {managedMcList.length} PG Biasa ({managedMcPct}% · @{managedMcWeight}%/soal) +{' '}
                           {managedPgkList.length} PG Kompleks ({managedPgkPct}% · @{managedPgkWeight}%/soal) ={' '}
                           <strong className="text-emerald-700">
-                            100% (Nilai Akhir 100)
+                            {managedTotalMax}% (Nilai Akhir 100)
                           </strong>
                         </span>
                       </div>
@@ -1394,13 +1539,13 @@ export default function ExamPage({
                         className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                       >
                         <KeyRound className="w-3.5 h-3.5" />
-                        Atur Persentase Bobot (%)
+                        Edit Lengkap / Bobot (%)
                       </button>
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs text-slate-500">
-                        Nomor 01 s.d. {String(activeManagedExam.jumlahSoal).padStart(2, '0')} aktif dinilai
+                      <span className="text-xs font-semibold text-blue-800">
+                        Ketuk nomor soal di bawah untuk langsung edit kunci jawaban (MC / MA)
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
@@ -1413,11 +1558,16 @@ export default function ExamPage({
                         </button>
                         <label className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
                           <FileSpreadsheet className="w-3.5 h-3.5" />
-                          <span>Upload Kunci Otomatis</span>
+                          <span>Upload Excel ke Paket Ini</span>
                           <input
                             type="file"
-                            accept=".xlsx,.xls"
-                            onChange={onUploadKeyExcel}
+                            accept=".xlsx,.xls,.csv"
+                            onChange={async (e) => {
+                              await onUploadKeyExcel(e, activeManagedExam);
+                              setDraftManagedKeys(null);
+                              setHasUnsavedKeyEdits(false);
+                              setEditingManagedKeyNo(null);
+                            }}
                             disabled={loading}
                             className="hidden"
                           />
@@ -1425,23 +1575,160 @@ export default function ExamPage({
                       </div>
                     </div>
 
+                    {/* Panel Edit Langsung 1 Nomor Kunci Jawaban */}
+                    {editingManagedKeyNo && editingKeyObj && (
+                      <div className="p-3 bg-blue-50 border border-blue-300 rounded-xl space-y-2.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-blue-950">
+                            Edit Kunci No.{editingManagedKeyNo.padStart(2, '0')} · Saat ini:{' '}
+                            <span className="font-mono text-blue-700">
+                              {editingKeyObj.answers.join('')} ({editingIsPgk ? 'PG Kompleks / MA' : 'PG Biasa / MC'})
+                            </span>
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleSwitchManagedKeyType(editingManagedKeyNo, 'PG')}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                                !editingIsPgk
+                                  ? 'bg-slate-900 text-white'
+                                  : 'bg-white border border-slate-300 text-slate-700'
+                              }`}
+                            >
+                              PG Biasa (MC)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSwitchManagedKeyType(editingManagedKeyNo, 'PGK')}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                                editingIsPgk
+                                  ? 'bg-blue-600 text-white'
+                                  : 'bg-white border border-slate-300 text-slate-700'
+                              }`}
+                            >
+                              PG Kompleks (MA)
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] font-semibold text-slate-700">
+                              {editingIsPgk ? 'Pilih >1 huruf:' : 'Pilih 1 huruf:'}
+                            </span>
+                            {OPTIONS.map((opt) => {
+                              const isChosen = editingKeyObj.answers.includes(opt);
+                              return (
+                                <button
+                                  key={opt}
+                                  type="button"
+                                  onClick={() =>
+                                    handleToggleManagedKeyOption(editingManagedKeyNo, opt)
+                                  }
+                                  className={`w-8 h-8 rounded-lg font-mono font-bold transition-colors cursor-pointer ${
+                                    isChosen
+                                      ? 'bg-blue-600 text-white shadow-xs'
+                                      : 'bg-white hover:bg-blue-100 border border-slate-300 text-slate-800'
+                                  }`}
+                                >
+                                  {opt}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <label className="text-[11px] font-semibold text-slate-700">
+                              Bobot:
+                            </label>
+                            <input
+                              type="number"
+                              step="0.5"
+                              min={0.1}
+                              max={100}
+                              value={editingKeyObj.weight}
+                              onChange={(e) => {
+                                const val = Math.max(0.1, Number(e.target.value) || 1);
+                                updateDraftKeyQuestion(editingManagedKeyNo, (curr) => ({
+                                  ...curr,
+                                  weight: val,
+                                }));
+                              }}
+                              className="w-16 bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-mono font-bold text-center"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setEditingManagedKeyNo(null)}
+                              className="px-2.5 py-1.5 bg-slate-900 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                            >
+                              Selesai
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Bar Simpan Perubahan Kunci Jawaban jika sudah ada nomor yang diedit */}
+                    {hasUnsavedKeyEdits && (
+                      <div className="p-2.5 bg-emerald-50 border border-emerald-300 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-emerald-950">
+                          Ada perubahan kunci jawaban yang belum disimpan.
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleAutoBalanceDraftKeysTo100}
+                            className="px-2.5 py-1.5 bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          >
+                            Auto-Pas 100%
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDraftManagedKeys(null);
+                              setHasUnsavedKeyEdits(false);
+                              setEditingManagedKeyNo(null);
+                            }}
+                            className="px-2.5 py-1.5 bg-white hover:bg-slate-100 text-slate-600 border border-slate-300 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          >
+                            Batal
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingKeyEdits}
+                            onClick={handleSaveManagedKeyEdits}
+                            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                          >
+                            {savingKeyEdits ? 'Menyimpan...' : 'Simpan Perubahan Kunci'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-5 sm:grid-cols-8 gap-1.5 text-xs font-mono tabular-nums max-h-60 overflow-y-auto p-1">
                       {Array.from({ length: activeManagedExam.jumlahSoal }, (_, i) => {
                         const qNo = String(i + 1);
-                        const k = activeManagedExam.kunciJawaban[qNo];
+                        const k = currentManagedKeyMap[qNo];
                         if (!k) return null;
                         const isPgk = k.type === 'PGK' || k.answers.length > 1;
+                        const isEditing = editingManagedKeyNo === qNo;
                         return (
-                          <div
+                          <button
                             key={qNo}
-                            title={`No.${qNo} (${isPgk ? 'MA/PGK' : 'MC/PG'}) · Kunci: ${k.answers.join('')} · Bobot: ${k.weight} poin`}
-                            className={`px-2 py-1.5 rounded-lg border flex flex-col justify-between gap-0.5 ${
-                              isPgk
-                                ? 'bg-blue-50/60 border-blue-200 text-blue-950'
-                                : 'bg-slate-50 border-slate-200 text-slate-800'
+                            type="button"
+                            onClick={() =>
+                              setEditingManagedKeyNo((prev) => (prev === qNo ? null : qNo))
+                            }
+                            title={`Klik untuk edit No.${qNo} (${isPgk ? 'MA/PGK' : 'MC/PG'}) · Kunci: ${k.answers.join('')} · Bobot: ${k.weight} poin`}
+                            className={`px-2 py-1.5 rounded-lg border flex flex-col justify-between gap-0.5 text-left transition-all cursor-pointer ${
+                              isEditing
+                                ? 'ring-2 ring-blue-600 bg-blue-100 border-blue-600 text-blue-950'
+                                : isPgk
+                                ? 'bg-blue-50/70 hover:bg-blue-100/70 border-blue-300 text-blue-950'
+                                : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-800'
                             }`}
                           >
-                            <div className="flex items-center justify-between text-[10px]">
+                            <div className="flex items-center justify-between text-[10px] w-full">
                               <span className="text-slate-500">
                                 {qNo.padStart(2, '0')}
                               </span>
@@ -1454,7 +1741,7 @@ export default function ExamPage({
                               </span>
                             </div>
                             <span className="font-bold truncate">{k.answers.join('')}</span>
-                          </div>
+                          </button>
                         );
                       })}
                     </div>
@@ -1553,7 +1840,7 @@ export default function ExamPage({
                 </span>
                 <input
                   type="file"
-                  accept=".xlsx,.xls"
+                  accept=".xlsx,.xls,.csv"
                   onChange={async (e) => {
                     await onUploadKeyExcel(e);
                     setShowKeyFormModal(false);
@@ -2088,8 +2375,90 @@ export default function ExamPage({
                 className="w-full border border-slate-300 p-2.5 rounded-lg font-mono text-xs leading-relaxed resize-none"
               />
               <p className="text-[11px] text-slate-500">
-                1 huruf (mis. <code className="font-mono font-bold">A</code>) = PG Biasa (@{bobotPerSoalMCDisplay}%/soal) · &gt;1 huruf (mis. <code className="font-mono font-bold">AC</code> / <code className="font-mono font-bold">BDE</code>) = PG Kompleks Humanis (@{bobotPerSoalPGKDisplay}%/soal, proporsional tanpa minus). Jika kunci multi-huruf kurang dari {safeSoalPGK}, maka {safeSoalPGK} nomor terakhir otomatis diset sebagai PG Kompleks.
+                1 huruf (mis. <code className="font-mono font-bold">A</code>) = PG Biasa (@{bobotPerSoalMCDisplay}%/soal) · &gt;1 huruf (mis. <code className="font-mono font-bold">AC</code> / <code className="font-mono font-bold">BDE</code>) = PG Kompleks Humanis (@{bobotPerSoalPGKDisplay}%/soal, proporsional tanpa minus). Atau klik nomor di bawah untuk edit per soal:
               </p>
+
+              {/* Editor Visual Per Nomor Soal (Klik Nomor untuk Ubah Kunci dengan Mudah) */}
+              {(() => {
+                const previewTokens = kunciText.toUpperCase().split(/[\s,]+/).filter(Boolean);
+                const activeIdx = editingFormKeyNo ? parseInt(editingFormKeyNo, 10) - 1 : -1;
+                const activeVal =
+                  activeIdx >= 0
+                    ? (previewTokens[activeIdx] || 'A').replace(/[^A-E]/g, '') || 'A'
+                    : '';
+
+                return (
+                  <div className="space-y-2 pt-1">
+                    {editingFormKeyNo && activeIdx >= 0 && (
+                      <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-blue-950">
+                          Edit No.{editingFormKeyNo.padStart(2, '0')} (Kunci: {activeVal})
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {OPTIONS.map((opt) => {
+                            const isChosen = activeVal.includes(opt);
+                            return (
+                              <button
+                                key={opt}
+                                type="button"
+                                onClick={() =>
+                                  handleTapFormKeyOption(
+                                    activeIdx,
+                                    opt,
+                                    activeVal.length > 1 || activeIdx >= safeSoalMC
+                                  )
+                                }
+                                className={`w-7 h-7 rounded-lg font-mono font-bold cursor-pointer ${
+                                  isChosen
+                                    ? 'bg-blue-600 text-white'
+                                    : 'bg-white border border-slate-300 text-slate-800'
+                                }`}
+                              >
+                                {opt}
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            onClick={() => setEditingFormKeyNo(null)}
+                            className="px-2 h-7 rounded-lg bg-slate-900 text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            OK
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-5 sm:grid-cols-8 gap-1 text-[11px] font-mono max-h-32 overflow-y-auto p-1 bg-slate-50 border border-slate-200 rounded-xl">
+                      {Array.from({ length: safeTotalSoal }, (_, idx) => {
+                        const qNo = String(idx + 1);
+                        const val = (previewTokens[idx] || 'A').replace(/[^A-E]/g, '') || 'A';
+                        const isMulti = val.length > 1 || idx >= safeSoalMC;
+                        const isSelected = editingFormKeyNo === qNo;
+                        return (
+                          <button
+                            key={qNo}
+                            type="button"
+                            onClick={() =>
+                              setEditingFormKeyNo((prev) => (prev === qNo ? null : qNo))
+                            }
+                            className={`px-1.5 py-1 rounded-md border flex items-center justify-between gap-1 cursor-pointer ${
+                              isSelected
+                                ? 'bg-blue-600 border-blue-600 text-white font-bold'
+                                : isMulti
+                                ? 'bg-blue-50 border-blue-200 text-blue-900'
+                                : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
+                            }`}
+                          >
+                            <span className="text-[9px] opacity-70">{qNo.padStart(2, '0')}</span>
+                            <span className="font-bold truncate">{val}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">

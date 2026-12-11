@@ -1226,20 +1226,62 @@ export default function App() {
     }
   }
 
-  async function handleUploadKeyExcel(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handleUploadKeyExcel(
+    e: React.ChangeEvent<HTMLInputElement>,
+    targetExam?: Exam
+  ) {
     const file = e.target.files?.[0];
     if (!file) return;
     setLoading(true);
     try {
+      let parsedExcel: Awaited<ReturnType<typeof parseAnswerKeyExcel>>;
+      try {
+        parsedExcel = await parseAnswerKeyExcel(file, bobotPG, bobotPGK);
+      } catch (parseErr) {
+        const msg =
+          parseErr instanceof Error
+            ? parseErr.message
+            : 'File Excel kunci jawaban tidak dapat dibaca. Pastikan format file .xlsx/.xls/.csv valid.';
+        showNotification(msg, 'warning');
+        return;
+      }
+
       const {
         kunciMap,
         jumlahSoal: total,
         detectedMapel,
         detectedKelas,
         detectedNamaUjian,
-      } = await parseAnswerKeyExcel(file, bobotPG, bobotPGK);
+      } = parsedExcel;
       if (total < 1 || total > 40) {
         showNotification('Jumlah soal pada Excel harus antara 1 sampai 40 soal.', 'warning');
+        return;
+      }
+
+      // Jika guru mengunggah Excel langsung dari dalam Modal Paket Ujian tertentu, perbarui langsung paket ujian tersebut
+      if (targetExam) {
+        const updatedTarget: Exam = {
+          ...targetExam,
+          jumlahSoal: total,
+          kapasitasLjk: DEFAULT_LJK_CAPACITY,
+          kunciJawaban: kunciMap,
+        };
+        await handleUpdateExamKeys(updatedTarget);
+        const allKeyItems = Object.values(kunciMap);
+        const uploadedPgkCount = allKeyItems.filter(
+          (k) => k.type === 'PGK' || k.answers.length > 1
+        ).length;
+        const sampleMc = allKeyItems.find((k) => k.type !== 'PGK' && k.answers.length <= 1);
+        const samplePgk = allKeyItems.find((k) => k.type === 'PGK' || k.answers.length > 1);
+        setJumlahSoal(total);
+        setJumlahSoalPGK(uploadedPgkCount);
+        if (sampleMc?.weight) setBobotPG(sampleMc.weight);
+        if (samplePgk?.weight) setBobotPGK(samplePgk.weight);
+        const orderedKeys = Array.from({ length: total }, (_, idx) => {
+          const k = kunciMap[String(idx + 1)];
+          return k ? k.answers.join('') : 'A';
+        });
+        setKunciText(orderedKeys.join(' '));
         return;
       }
 
@@ -1320,7 +1362,7 @@ export default function App() {
         namaUjian.trim() ||
         'Penilaian Sekolah'
       ).slice(0, 120);
-      const cleanMapel = activeMapel.trim().slice(0, 100);
+      const cleanMapel = (activeMapel || 'Mata Pelajaran').trim().slice(0, 100);
 
       const createdExams: Exam[] = [];
       const createdIds = new Set<string>();
@@ -1328,7 +1370,11 @@ export default function App() {
       const examBatch = writeBatch(db);
 
       for (const targetKelas of targetClasses) {
-        const examDocId = `ex_${cleanMapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
+        const mapelSlug =
+          cleanMapel.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').toLowerCase() || 'mapel';
+        const kelasSlug =
+          targetKelas.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').toLowerCase() || 'kelas';
+        const examDocId = `ex_${mapelSlug}_${kelasSlug}`.slice(0, 120);
         const newExamObj: Exam = {
           id: examDocId,
           namaUjian: cleanNamaUjian,
@@ -1419,11 +1465,148 @@ export default function App() {
           : `Kunci jawaban LJK ${cleanMapel} (${targetClasses[0]} · ${total - uploadedPgkCount} PG Biasa + ${uploadedPgkCount} PG Kompleks · Total Skor ${totalMaxWeight}%) tersimpan!`
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'exams');
+      const msg =
+        error instanceof Error
+          ? error.message
+          : 'Terjadi kesalahan saat menyimpan kunci jawaban.';
+      showNotification(msg, 'warning');
     } finally {
       setLoading(false);
       e.target.value = '';
     }
+  }
+
+  async function handleUpdateExamKeys(updatedExam: Exam) {
+    const cleanId = updatedExam.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
+    const clampedSoal = Math.min(40, Math.max(1, Number(updatedExam.jumlahSoal) || 1));
+    const sanitizedExam: Exam = {
+      ...updatedExam,
+      id: cleanId,
+      namaUjian: (updatedExam.namaUjian || 'Penilaian Sekolah').trim().slice(0, 120),
+      mapel: (updatedExam.mapel || 'Mata Pelajaran').trim().slice(0, 100),
+      kelas: (updatedExam.kelas || 'Kelas 10').trim().slice(0, 50),
+      jumlahSoal: clampedSoal,
+      kapasitasLjk: updatedExam.kapasitasLjk || DEFAULT_LJK_CAPACITY,
+    };
+
+    let touchedBundles = false;
+    for (const [bId, bundle] of resultBundlesRef.current.entries()) {
+      if (bundle.examId === cleanId && bundle.hasilMap) {
+        const nextHasilMap: Record<string, StoredStudentResult> = {};
+        for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
+          const recalc = recalculateResultWithManualAnswers(
+            { ...res, previewImage: '' },
+            res.detailJawaban || {},
+            sanitizedExam
+          );
+          const { previewImage: _omit, ...stored } = recalc;
+          void _omit;
+          nextHasilMap[pKey] = stored;
+        }
+        bundle.hasilMap = nextHasilMap;
+        pendingBundleIdsRef.current.add(bId);
+        touchedBundles = true;
+      }
+    }
+
+    setExams((prev) => {
+      const exists = prev.some((item) => item.id === cleanId);
+      const next = exists
+        ? prev.map((item) => (item.id === cleanId ? sanitizedExam : item))
+        : [sanitizedExam, ...prev];
+      saveCachedExams(next);
+      return next;
+    });
+
+    if (touchedBundles) {
+      rebuildResultsFromBundles();
+      flushPendingResultBundles();
+    }
+
+    try {
+      await setDoc(doc(db, 'exams', cleanId), {
+        schoolId: SCHOOL_ID,
+        ownerId: activeOwnerId,
+        namaUjian: sanitizedExam.namaUjian,
+        mapel: sanitizedExam.mapel,
+        kelas: sanitizedExam.kelas,
+        jumlahSoal: sanitizedExam.jumlahSoal,
+        kapasitasLjk: sanitizedExam.kapasitasLjk,
+        kunciJawaban: sanitizedExam.kunciJawaban,
+        createdAt: serverTimestamp(),
+      });
+      showNotification(
+        `Perubahan kunci jawaban ${sanitizedExam.mapel} (${sanitizedExam.kelas}) berhasil disimpan${
+          touchedBundles ? ' & nilai siswa otomatis dihitung ulang!' : '!'
+        }`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `exams/${cleanId}`);
+    }
+  }
+
+  async function handleUpdateScanResult(updated: ScanResult) {
+    const targetExamId = updated.examId || selectedExam?.id || DEFAULT_STARTER_EXAM.id;
+    const targetMapel = (updated.mapel || selectedExam?.mapel || 'Mapel').slice(0, 100);
+    const targetKelas = (updated.kelas || selectedExam?.kelas || 'Kelas 10').slice(0, 50);
+    const cleanPresensi = (updated.presensi || '01').trim().padStart(2, '0').slice(0, 20);
+    const cleanStudentId = (updated.studentId || `stu_${cleanPresensi}`)
+      .replace(/[^a-zA-Z0-9_\-]/g, '_')
+      .slice(0, 128);
+    const resultDocId =
+      updated.id ||
+      `res_${targetExamId}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_')}_${cleanPresensi.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    const bundleId = getClassResultBundleId(targetExamId, targetKelas);
+
+    const storedEntry: StoredStudentResult = {
+      id: resultDocId,
+      examId: targetExamId,
+      studentId: cleanStudentId,
+      presensi: cleanPresensi,
+      nama: (updated.nama || 'Siswa').trim().slice(0, 120),
+      kelas: targetKelas,
+      mapel: targetMapel,
+      benar: updated.benar,
+      salah: updated.salah,
+      kosong: updated.kosong,
+      skor: updated.skor,
+      statusRagu: updated.statusRagu,
+      detailJawaban: updated.detailJawaban,
+    };
+
+    const existingBundle = resultBundlesRef.current.get(bundleId) || {
+      schoolId: SCHOOL_ID,
+      ownerId: activeOwnerId,
+      examId: targetExamId,
+      kelas: targetKelas,
+      mapel: targetMapel,
+      hasilMap: {},
+    };
+
+    resultBundlesRef.current.set(bundleId, {
+      ...existingBundle,
+      ownerId: activeOwnerId,
+      examId: targetExamId,
+      kelas: targetKelas,
+      mapel: targetMapel,
+      hasilMap: {
+        ...existingBundle.hasilMap,
+        [cleanPresensi]: storedEntry,
+      },
+    });
+
+    rebuildResultsFromBundles();
+    setInspectedResult({
+      ...storedEntry,
+      previewImage: updated.previewImage || previewImagesRef.current.get(resultDocId) || '',
+    });
+
+    pendingBundleIdsRef.current.add(bundleId);
+    setPendingSyncCount(pendingBundleIdsRef.current.size);
+    await flushPendingResultBundles();
+    showNotification(
+      `Jawaban ${storedEntry.nama} (${targetKelas}) diperbarui · Nilai Akhir: ${storedEntry.skor}!`
+    );
   }
 
   async function handleSaveExamManual() {
@@ -2186,6 +2369,7 @@ export default function App() {
             loading={loading}
             onUploadKeyExcel={handleUploadKeyExcel}
             onSaveExamManual={handleSaveExamManual}
+            onUpdateExamKeys={handleUpdateExamKeys}
             onCloneExamToClasses={handleCloneExamToClasses}
             onDeleteExam={handleDeleteExam}
             onDownloadKeyTemplate={downloadAnswerKeyTemplateExcel}
@@ -2221,6 +2405,7 @@ export default function App() {
             inspectedResult={inspectedResult}
             onSelectInspectedResult={setInspectedResult}
             inspectedExam={inspectedExam}
+            onUpdateScanResult={handleUpdateScanResult}
             onDeleteResult={handleDeleteResult}
             onClearAllResults={handleClearAllResults}
             onGoToExamPage={() => setTab('ujian')}

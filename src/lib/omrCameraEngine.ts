@@ -302,6 +302,98 @@ export function decodeQrFromHighResSource(
 }
 
 /**
+ * Melakukan Perspective-Warp khusus untuk kotak QR Code (x=164..190mm, y=21.5..44mm)
+ * langsung dari sumber resolusi asli (kamera/foto HD) menggunakan 4 anchor sudut yang sudah terdeteksi.
+ * Hasilnya jauh lebih tajam dibanding membaca QR dari kanvas yang sudah diperkecil!
+ */
+export function decodeWarpedQrFromAnchors(
+  sourceCanvas: HTMLCanvasElement,
+  corners: { tl: Point2D; tr: Point2D; bl: Point2D; br: Point2D }
+): QrIdentityPayload | null {
+  const sw = sourceCanvas.width;
+  const sh = sourceCanvas.height;
+  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!srcCtx || sw < 64 || sh < 64) return null;
+
+  const halfSize = HALF_ANCHORS.size / 2;
+  const idealTL: Point2D = { x: HALF_ANCHORS.tl.x + halfSize, y: HALF_ANCHORS.tl.y + halfSize };
+  const idealTR: Point2D = { x: HALF_ANCHORS.tr.x + halfSize, y: HALF_ANCHORS.tr.y + halfSize };
+  const idealBR: Point2D = { x: HALF_ANCHORS.br.x + halfSize, y: HALF_ANCHORS.br.y + halfSize };
+  const idealBL: Point2D = { x: HALF_ANCHORS.bl.x + halfSize, y: HALF_ANCHORS.bl.y + halfSize };
+
+  const H = solveHomographyMatrix(
+    [idealTL, idealTR, idealBR, idealBL],
+    [corners.tl, corners.tr, corners.br, corners.bl]
+  );
+  if (!H) return null;
+
+  const srcData = srcCtx.getImageData(0, 0, sw, sh).data;
+  const qrCanvas = document.createElement('canvas');
+  const qrCtx = qrCanvas.getContext('2d', { willReadFrequently: true });
+  if (!qrCtx) return null;
+
+  // Uji 2 jendela mm di sekitar kotak QR (ketat di dalam bingkai & sedikit lebih longgar)
+  const mmBoxes = [
+    { x0: 165.4, y0: 22.1, x1: 188.6, y1: 43.7, size: 280 },
+    { x0: 162.8, y0: 20.0, x1: 190.6, y1: 45.2, size: 300 },
+  ];
+  const quietPad = 16;
+
+  for (const box of mmBoxes) {
+    const outW = box.size + quietPad * 2;
+    const outH = box.size + quietPad * 2;
+    qrCanvas.width = outW;
+    qrCanvas.height = outH;
+    const outImg = qrCtx.createImageData(outW, outH);
+    const dst = outImg.data;
+    dst.fill(255);
+
+    const mmW = box.x1 - box.x0;
+    const mmH = box.y1 - box.y0;
+
+    for (let py = 0; py < box.size; py++) {
+      const mmY = box.y0 + (py / box.size) * mmH;
+      const dstRow = (py + quietPad) * outW;
+      for (let px = 0; px < box.size; px++) {
+        const mmX = box.x0 + (px / box.size) * mmW;
+        const denom = H[6] * mmX + H[7] * mmY + 1;
+        const sx = (H[0] * mmX + H[1] * mmY + H[2]) / denom;
+        const sy = (H[3] * mmX + H[4] * mmY + H[5]) / denom;
+        const clampedX = Math.min(sw - 1.001, Math.max(0, sx));
+        const clampedY = Math.min(sh - 1.001, Math.max(0, sy));
+        const x0 = Math.floor(clampedX);
+        const y0 = Math.floor(clampedY);
+        const x1 = Math.min(sw - 1, x0 + 1);
+        const y1 = Math.min(sh - 1, y0 + 1);
+        const fx = clampedX - x0;
+        const fy = clampedY - y0;
+        const w00 = (1 - fx) * (1 - fy);
+        const w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy;
+        const w11 = fx * fy;
+
+        const i00 = (y0 * sw + x0) * 4;
+        const i10 = (y0 * sw + x1) * 4;
+        const i01 = (y1 * sw + x0) * 4;
+        const i11 = (y1 * sw + x1) * 4;
+        const di = (dstRow + px + quietPad) * 4;
+
+        dst[di] = srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
+        dst[di + 1] = srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11;
+        dst[di + 2] = srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11;
+        dst[di + 3] = 255;
+      }
+    }
+
+    qrCtx.putImageData(outImg, 0, 0);
+    const decoded = decodeQrFromCroppedCanvas(qrCanvas);
+    if (decoded) return decoded;
+  }
+
+  return null;
+}
+
+/**
  * Membaca QR Code Identitas Siswa secara cepat & akurat pada kanvas LJK:
  * - Memotong tepat di dalam kotak QR (membuang garis bingkai luar & judul hitam "QR IDENTITAS")
  * - Menambahkan quiet-zone putih bersih 14px di sekeliling potongan QR
@@ -859,6 +951,7 @@ function measureBubbleFill(
   coreLum: number;
   medianLum: number;
   donutLum: number;
+  donutP25Lum: number;
   effLum: number;
   paperLum: number;
   darkRatio: number;
@@ -904,15 +997,15 @@ function measureBubbleFill(
   }
 
   // Interior bulatan:
-  // - coreR = 0.64 * radiusPx (aman di dalam garis lingkaran 1.0 * radiusPx)
-  // - donutInnerR = 0.34 * radiusPx (di luar huruf cetakan kecil A/B/C/D/E di pusat bulatan)
-  const coreR = Math.max(2.8, radiusPx * 0.64);
+  // - coreR = 0.68 * radiusPx (aman di dalam garis lingkaran 1.0 * radiusPx, menangkap arsiran pensil & silang/centang pulpen)
+  // - donutInnerR = 0.35 * radiusPx (di luar huruf cetakan kecil A/B/C/D/E di pusat bulatan -> 100% kertas putih jika kosong!)
+  const coreR = Math.max(2.8, radiusPx * 0.68);
   const coreR2 = coreR * coreR;
-  const donutInnerR = Math.max(1.4, radiusPx * 0.34);
+  const donutInnerR = Math.max(1.5, radiusPx * 0.35);
   const donutInnerR2 = donutInnerR * donutInnerR;
 
-  // Ambang piksel gelap: harus minimal 25% lebih gelap DAN minimal 30 level di bawah kertas putih lokal
-  const darkPixelThresh = Math.min(paperLum * 0.75, paperLum - 30);
+  // Ambang piksel gelap peka untuk pensil 2B tipis maupun pulpen: >= 17% lebih gelap & >= 20 level di bawah kertas lokal
+  const darkPixelThresh = Math.min(paperLum * 0.83, paperLum - 20);
 
   const bx0 = Math.max(0, Math.floor(cx - coreR));
   const by0 = Math.max(0, Math.floor(cy - coreR));
@@ -927,6 +1020,9 @@ function measureBubbleFill(
   let donutCount = 0;
   let donutSum = 0;
   let donutDarkCount = 0;
+
+  // Histogram terpisah ringan untuk zona donut bebas-huruf (menghitung persentil-25 untuk mendeteksi silang/centang tipis)
+  const donutBins = new Uint16Array(256);
 
   for (let py = by0; py <= by1; py++) {
     const dy = py - cy;
@@ -944,6 +1040,7 @@ function measureBubbleFill(
           coreDarkCount++;
         }
         if (d2 >= donutInnerR2) {
+          donutBins[v]++;
           donutCount++;
           donutSum += v;
           if (isDark) {
@@ -960,7 +1057,7 @@ function measureBubbleFill(
   const donutDarkRatio = donutCount > 0 ? donutDarkCount / donutCount : darkRatio;
 
   // Hitung Median (persentil ke-50) kecerahan core:
-  // Pada bulatan kosong, >82% piksel adalah kertas putih sehingga medianLum = kertas putih!
+  // Pada bulatan kosong, >80% piksel adalah kertas putih sehingga medianLum = kertas putih!
   let medianLum = coreLum;
   if (coreCount > 0) {
     const medianRank = Math.floor(coreCount * 0.50);
@@ -974,10 +1071,25 @@ function measureBubbleFill(
     }
   }
 
-  // effLum menggabungkan Zona Donut Bebas-Huruf (50%), Median (30%), dan Rata-rata Core (20%)
-  const effLum = donutLum * 0.50 + medianLum * 0.30 + coreLum * 0.20;
+  // Hitung Persentil-25 zona donut bebas-huruf:
+  // Pada bulatan KOSONG, persentil-25 zona donut tetap putih bersih; pada tanda silang/centang pulpen atau pensil tipis, langsung gelap drastis!
+  let donutP25Lum = donutLum;
+  if (donutCount > 0) {
+    const p25Rank = Math.max(1, Math.floor(donutCount * 0.25));
+    let acc = 0;
+    for (let b = 0; b < 256; b++) {
+      acc += donutBins[b];
+      if (acc >= p25Rank) {
+        donutP25Lum = b;
+        break;
+      }
+    }
+  }
+
+  // effLum menggabungkan Zona Donut Bebas-Huruf (52%), Median (23%), dan Rata-rata Core (25%)
+  const effLum = donutLum * 0.52 + medianLum * 0.23 + coreLum * 0.25;
   const contrastDrop = Math.max(0, (paperLum - effLum) / Math.max(60, paperLum));
-  const fillScore = contrastDrop * 0.50 + donutDarkRatio * 0.30 + darkRatio * 0.20;
+  const fillScore = contrastDrop * 0.45 + donutDarkRatio * 0.35 + darkRatio * 0.20;
 
   return {
     bestX: cx,
@@ -985,6 +1097,7 @@ function measureBubbleFill(
     coreLum,
     medianLum,
     donutLum,
+    donutP25Lum,
     effLum,
     paperLum,
     darkRatio,
@@ -1006,11 +1119,11 @@ function calibrateGlobalGridOffset(
   scaleY: number,
   activeQuestionCount: number
 ): { dx: number; dy: number } {
-  const candidates = [-2, -1, 0, 1, 2];
+  const candidates = [-3, -2, -1, 0, 1, 2, 3];
   let bestOffset = { dx: 0, dy: 0 };
   let bestScore = 0; // Offset (0,0) menjadi default kecuali ada baris terarsir nyata yang lebih baik
 
-  const maxSample = Math.min(activeQuestionCount, 20);
+  const maxSample = Math.min(activeQuestionCount, 24);
 
   for (const dy of candidates) {
     for (const dx of candidates) {
@@ -1026,7 +1139,7 @@ function calibrateGlobalGridOffset(
           const pos = getHalfBubblePosition(q, optIdx, 0);
           const cx = Math.round(pos.x * scaleX + dx);
           const cy = Math.round(pos.y * scaleY + dy);
-          const r = Math.max(2, Math.round(pos.radius * scaleX * 0.52));
+          const r = Math.max(2, Math.round(pos.radius * scaleX * 0.55));
 
           let s = 0;
           let c = 0;
@@ -1049,13 +1162,13 @@ function calibrateGlobalGridOffset(
 
         // Hanya hitung baris yang benar-benar memiliki bulatan gelap (bukan bulatan kosong!)
         const spread = secondMaxLum - minLum;
-        if (spread >= 34 && minLum < secondMaxLum * 0.76) {
+        if (spread >= 24 && minLum < secondMaxLum * 0.84) {
           validFilledRows++;
           contrastSum += spread;
         }
       }
 
-      const penalty = (Math.abs(dx) + Math.abs(dy)) * 4.0;
+      const penalty = (Math.abs(dx) + Math.abs(dy)) * 3.5;
       const score = validFilledRows >= 2 ? contrastSum - penalty : -1;
       if (score > bestScore) {
         bestScore = score;
@@ -1161,11 +1274,16 @@ export interface HumanisQuestionEvaluation {
  *      siswa tetap memperoleh skor parsial humanis (50% bobot soal), tidak langsung dihukum 0.
  */
 export function evaluateHumanisQuestion(
-  qKey: QuestionKey,
+  qKey?: QuestionKey,
   rawAnswer?: string | null
 ): HumanisQuestionEvaluation {
-  const isMa = qKey.type === 'PGK' || qKey.answers.length > 1;
-  const maxWeight = qKey.weight || (isMa ? 6 : 2);
+  const safeKey: QuestionKey = qKey || {
+    type: 'PG',
+    answers: ['A'],
+    weight: 2,
+  };
+  const isMa = safeKey.type === 'PGK' || safeKey.answers.length > 1;
+  const maxWeight = safeKey.weight || (isMa ? 6 : 2);
   const clean = (rawAnswer || '').toUpperCase().trim();
 
   if (!clean || clean === '-') {
@@ -1215,7 +1333,7 @@ export function evaluateHumanisQuestion(
   let bCount = 0;
   let sCount = 0;
   chosen.forEach((c) => {
-    if (qKey.answers.includes(c)) bCount++;
+    if (safeKey.answers.includes(c)) bCount++;
     else sCount++;
   });
 
@@ -1270,7 +1388,7 @@ export function evaluateHumanisQuestion(
   }
 
   // Soal MA (Multiple Answer / PGK)
-  const kCount = Math.max(1, qKey.answers.length);
+  const kCount = Math.max(1, safeKey.answers.length);
   if (bCount === 0 || chosen.length >= OPTIONS.length) {
     return {
       poin: 0,
@@ -1393,9 +1511,25 @@ export function processCameraFrame(
   const rawCtx = canvas.getContext('2d', { willReadFrequently: true })!;
   const anchorCheck = detectFourAnchors(rawCtx, canvas.width, canvas.height);
 
-  // 1. Baca QR pada citra asli sebelum warp jika belum ada fallbackQrPayload
+  // 1. Baca QR pada resolusi asli sumber (termasuk High-Res Homography QR Crop langsung dari 4 anchor!)
+  let highResAnchorQr: QrIdentityPayload | null = fallbackQrPayload || null;
+  if (
+    !highResAnchorQr &&
+    anchorCheck.locked &&
+    anchorCheck.corners.tl &&
+    anchorCheck.corners.tr &&
+    anchorCheck.corners.bl &&
+    anchorCheck.corners.br
+  ) {
+    highResAnchorQr = decodeWarpedQrFromAnchors(canvas, {
+      tl: anchorCheck.corners.tl,
+      tr: anchorCheck.corners.tr,
+      bl: anchorCheck.corners.bl,
+      br: anchorCheck.corners.br,
+    });
+  }
   const unwarpedQrCandidate: QrIdentityPayload | null =
-    fallbackQrPayload || decodeLjkQrCode(canvas, false);
+    highResAnchorQr || decodeLjkQrCode(canvas, false);
 
   // 2. Jika 4 anchor sudut terdeteksi, luruskan perspektif ke 1050x742 agar posisi QR & bulatan 100% presisi
   if (
@@ -1425,8 +1559,9 @@ export function processCameraFrame(
   const w = canvas.width;
   const h = canvas.height;
 
-  // 3. Prioritaskan QR hasil citra warped atau citra resolusi tinggi asli
+  // 3. Prioritaskan QR hasil citra resolusi tinggi / warped
   const qrPayload =
+    highResAnchorQr ||
     (anchorCheck.locked ? decodeLjkQrCode(canvas, true) : null) ||
     unwarpedQrCandidate;
 
@@ -1508,18 +1643,20 @@ export function processCameraFrame(
   }
 
   // Ambang verifikasi berlapis berdasarkan tingkat kepekaan:
-  // Menjamin bulatan KOSONG (yang hanya berisi huruf cetakan abu-abu A/B/C/D/E) 100% terbaca KOSONG (0 poin),
-  // sedangkan bulatan yang benar-benar dihitamkan siswa (pensil/pulpen) terdeteksi akurat.
+  // Menjamin bulatan KOSONG (yang hanya berisi huruf cetakan A/B/C/D/E di pusat) 100% terbaca KOSONG (0 poin),
+  // sedangkan bulatan yang dihitamkan pensil 2B tipis, pulpen, maupun tanda silang/centang terdeteksi sangat sensitif & akurat.
   const minDropRatio =
-    sensitivity === 'sangat_peka' ? 0.11 : sensitivity === 'tinggi' ? 0.15 : 0.20;
+    sensitivity === 'sangat_peka' ? 0.08 : sensitivity === 'tinggi' ? 0.12 : 0.17;
   const minDropAbs =
-    sensitivity === 'sangat_peka' ? 16.0 : sensitivity === 'tinggi' ? 22.0 : 28.0;
+    sensitivity === 'sangat_peka' ? 11.5 : sensitivity === 'tinggi' ? 16.5 : 23.0;
   const minDarkRatio =
-    sensitivity === 'sangat_peka' ? 0.24 : sensitivity === 'tinggi' ? 0.32 : 0.40;
+    sensitivity === 'sangat_peka' ? 0.16 : sensitivity === 'tinggi' ? 0.24 : 0.34;
   const minDonutDarkRatio =
-    sensitivity === 'sangat_peka' ? 0.19 : sensitivity === 'tinggi' ? 0.26 : 0.34;
+    sensitivity === 'sangat_peka' ? 0.14 : sensitivity === 'tinggi' ? 0.20 : 0.28;
+  const minDonutP25Drop =
+    sensitivity === 'sangat_peka' ? 22.0 : sensitivity === 'tinggi' ? 30.0 : 38.0;
   const noiseMultiplier =
-    sensitivity === 'sangat_peka' ? 2.15 : sensitivity === 'tinggi' ? 2.45 : 2.80;
+    sensitivity === 'sangat_peka' ? 1.90 : sensitivity === 'tinggi' ? 2.25 : 2.60;
 
   let benar = 0;
   let salah = 0;
@@ -1572,6 +1709,7 @@ export function processCameraFrame(
         coreLum: sample.coreLum,
         medianLum: sample.medianLum,
         donutLum: sample.donutLum,
+        donutP25Lum: sample.donutP25Lum,
         effLum: sample.effLum,
         paperLum: sample.paperLum,
         darkRatio: sample.darkRatio,
@@ -1580,6 +1718,7 @@ export function processCameraFrame(
         dropAbs: 0,
         dropRatio: 0,
         donutDropAbs: 0,
+        donutP25Drop: 0,
         medianDropAbs: 0,
       };
     });
@@ -1588,7 +1727,7 @@ export function processCameraFrame(
     const sortedByBrightest = [...rowScores].sort((a, b) => b.effLum - a.effLum);
     const isMaQuestion = qKey.type === 'PGK' || qKey.answers.length > 1;
 
-    // Referensi bulatan kosong diambil dari 2 bulatan paling terang di baris tersebut
+    // Referensi bulatan kosong diambil dari 2-3 bulatan paling terang di baris tersebut
     const emptyRefLum = isMaQuestion
       ? (sortedByBrightest[0].effLum + sortedByBrightest[1].effLum) / 2
       : (sortedByBrightest[0].effLum +
@@ -1601,6 +1740,12 @@ export function processCameraFrame(
           sortedByBrightest[1].donutLum +
           sortedByBrightest[2].donutLum) /
         3;
+    const emptyRefDonutP25 = isMaQuestion
+      ? (sortedByBrightest[0].donutP25Lum + sortedByBrightest[1].donutP25Lum) / 2
+      : (sortedByBrightest[0].donutP25Lum +
+          sortedByBrightest[1].donutP25Lum +
+          sortedByBrightest[2].donutP25Lum) /
+        3;
     const emptyRefMedian = isMaQuestion
       ? (sortedByBrightest[0].medianLum + sortedByBrightest[1].medianLum) / 2
       : (sortedByBrightest[0].medianLum +
@@ -1609,37 +1754,50 @@ export function processCameraFrame(
         3;
 
     const emptyNoise = isMaQuestion
-      ? Math.max(3.0, sortedByBrightest[0].effLum - sortedByBrightest[1].effLum)
-      : Math.max(3.0, sortedByBrightest[0].effLum - sortedByBrightest[2].effLum);
+      ? Math.max(2.6, sortedByBrightest[0].effLum - sortedByBrightest[1].effLum)
+      : Math.max(2.6, sortedByBrightest[0].effLum - sortedByBrightest[2].effLum);
 
     rowScores.forEach((b) => {
       b.dropAbs = Math.max(0, emptyRefLum - b.effLum);
       b.dropRatio = b.dropAbs / Math.max(65, emptyRefLum);
       b.donutDropAbs = Math.max(0, emptyRefDonut - b.donutLum);
+      b.donutP25Drop = Math.max(0, emptyRefDonutP25 - b.donutP25Lum);
       b.medianDropAbs = Math.max(0, emptyRefMedian - b.medianLum);
     });
 
-    const rowMinDropRatio = isMaQuestion ? minDropRatio * 0.90 : minDropRatio;
-    const rowMinDropAbs = isMaQuestion ? minDropAbs * 0.90 : minDropAbs;
-    const rowMinDarkRatio = isMaQuestion ? minDarkRatio * 0.90 : minDarkRatio;
-    const rowMinDonutDarkRatio = isMaQuestion ? minDonutDarkRatio * 0.90 : minDonutDarkRatio;
+    const rowMinDropRatio = isMaQuestion ? minDropRatio * 0.88 : minDropRatio;
+    const rowMinDropAbs = isMaQuestion ? minDropAbs * 0.88 : minDropAbs;
+    const rowMinDarkRatio = isMaQuestion ? minDarkRatio * 0.88 : minDarkRatio;
+    const rowMinDonutDarkRatio = isMaQuestion ? minDonutDarkRatio * 0.88 : minDonutDarkRatio;
 
-    // Syarat wajib bulatan dianggap DIJAWAB / DIHITAMKAN siswa (Multi-Gate Verification):
-    // 1. Penurunan kecerahan relatif terhadap bulatan kosong di baris yang sama >= rowMinDropAbs & rowMinDropRatio
-    // 2. Luas area gelap di dalam bulatan (darkRatio) >= rowMinDarkRatio (minimal 24%-40% luas bulatan benar-benar hitam)
-    // 3. Zona cincin bebas-huruf (donutDarkRatio & donutDropAbs) juga menghitam (membuktikan bukan sekadar huruf cetakan A/B/C/D/E!)
-    // 4. Melampaui variasi noise alami antar bulatan kosong di baris tersebut
-    let filled = rowScores.filter(
-      (b) =>
+    // Dual-Path Verification yang SANGAT PEKA pada arsiran pensil tipis maupun silang/centang pulpen,
+    // namun tetap 100% KEBAL terhadap bulatan kosong (karena zona cincin donut bebas-huruf = 0 tinta cetak):
+    let filled = rowScores.filter((b) => {
+      const beatsNoise =
+        b.dropAbs >= emptyNoise * (isMaQuestion ? 1.75 : noiseMultiplier) ||
+        (b.darkRatio >= 0.42 && b.donutDarkRatio >= 0.34 && b.dropRatio >= 0.14);
+
+      // Jalur A: Arsiran pensil 2B (tebal maupun tipis) atau pulpen penuh
+      const isShadedMark =
         b.dropAbs >= rowMinDropAbs &&
         b.dropRatio >= rowMinDropRatio &&
         b.darkRatio >= rowMinDarkRatio &&
         b.donutDarkRatio >= rowMinDonutDarkRatio &&
-        b.donutDropAbs >= rowMinDropAbs * 0.78 &&
-        (b.medianDropAbs >= rowMinDropAbs * 0.55 || b.darkRatio >= 0.42) &&
-        (b.dropAbs >= emptyNoise * (isMaQuestion ? 1.95 : noiseMultiplier) ||
-          (b.darkRatio >= 0.50 && b.donutDarkRatio >= 0.42 && b.dropRatio >= 0.18))
-    );
+        b.donutDropAbs >= rowMinDropAbs * 0.72 &&
+        (b.medianDropAbs >= rowMinDropAbs * 0.45 ||
+          b.donutP25Drop >= minDonutP25Drop ||
+          b.darkRatio >= 0.34) &&
+        beatsNoise;
+
+      // Jalur B: Goresan tanda silang (X) / centang (✓) pulpen tipis di dalam zona donut bebas-huruf
+      const isPenStrokeMark =
+        b.donutDarkRatio >= Math.max(0.12, rowMinDonutDarkRatio * 0.92) &&
+        b.donutP25Drop >= minDonutP25Drop + 4 &&
+        b.donutDropAbs >= Math.max(8.5, rowMinDropAbs * 0.75) &&
+        b.dropAbs >= Math.max(9.0, emptyNoise * 1.85);
+
+      return isShadedMark || isPenStrokeMark;
+    });
 
     // Untuk soal MA (Multiple Answer), jika siswa menghitamkan >1 bulatan dan salah satu bulatan sedikit lebih tipis,
     // tangkap bulatan pendamping HANYA jika zona donut bebas-hurufnya juga benar-benar diarsir gelap
@@ -1648,10 +1806,10 @@ export function processCameraFrame(
       const additional = rowScores.filter(
         (b) =>
           !filled.some((f) => f.opt === b.opt) &&
-          b.dropAbs >= Math.max(13.0, topFilledDrop * 0.55) &&
-          b.darkRatio >= 0.22 &&
-          b.donutDarkRatio >= 0.17 &&
-          b.donutDropAbs >= 11.0
+          b.dropAbs >= Math.max(10.0, topFilledDrop * 0.48) &&
+          b.darkRatio >= 0.15 &&
+          b.donutDarkRatio >= 0.12 &&
+          b.donutDropAbs >= 8.5
       );
       if (additional.length > 0 && filled.length + additional.length <= 4) {
         filled = [...filled, ...additional].sort(

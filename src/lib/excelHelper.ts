@@ -2,28 +2,102 @@ import * as XLSX from 'xlsx';
 import { Student, QuestionKey } from './ljkGenerator';
 import { ScanResult } from './omrCameraEngine';
 
+function normalizeHeaderKey(val: unknown): string {
+  return String(val ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function parseFlexibleNumber(val: unknown): number {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : NaN;
+  }
+  const str = String(val ?? '')
+    .trim()
+    .replace(/%/g, '')
+    .replace(/\s+/g, '')
+    .replace(/,/g, '.');
+  if (!str) return NaN;
+  const num = Number(str);
+  return Number.isFinite(num) ? num : NaN;
+}
+
+function extractQuestionNumber(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const rounded = Math.round(val);
+    return rounded >= 1 && rounded <= 40 ? rounded : null;
+  }
+  const str = String(val ?? '').trim();
+  if (!str) return null;
+  // Abaikan baris ringkasan seperti "Total", "Jumlah", "Keterangan", "Rata-rata"
+  if (/^(total|jumlah|skor|nilai|rata|ket|catatan|nb|petunjuk)/i.test(str)) {
+    return null;
+  }
+  // Terima format "1", "01", "1.", "No. 1", "Soal 1", "#1"
+  const match = str.match(/^(?:no\.?|nomor|soal|#)?\s*0*(\d{1,2})\s*[.)]?$/i);
+  if (!match) return null;
+  const n = parseInt(match[1], 10);
+  return n >= 1 && n <= 40 ? n : null;
+}
+
+function extractValidAnswers(val: unknown): string[] {
+  const raw = String(val ?? '')
+    .trim()
+    .toUpperCase();
+  if (!raw) return [];
+  // Abaikan kata-kata header atau keterangan panjang yang bukan kunci jawaban
+  if (
+    /^(KUNCI|JAWABAN|PILIHAN|TIPE|BOBOT|SKOR|TOTAL|JUMLAH|CONTOH|KETERANGAN|KOSONG|BELUM)/.test(
+      raw
+    )
+  ) {
+    return [];
+  }
+  // Hapus pemisah umum (spasi, koma, titik koma, titik, strip, slash, tanda &/+)
+  // lalu validasi bahwa isi memang huruf A-E (bukan kalimat acak seperti "Bahasa Indonesia")
+  const strippedSeparators = raw.replace(/[\s,.;:/\\\-+&|()[\]]+/g, '');
+  if (!strippedSeparators || !/^[A-E]+$/.test(strippedSeparators)) {
+    // Fallback untuk format seperti "A (Benar)" atau "A, C" -> cek token awal
+    const tokens = raw.split(/[\s,.;:/\\\-+&|]+/).filter(Boolean);
+    const letterTokens = tokens.filter((t) => /^[A-E]+$/.test(t));
+    if (letterTokens.length === 0 || letterTokens.length !== tokens.length) {
+      return [];
+    }
+    return Array.from(new Set(letterTokens.join('').split(''))).sort();
+  }
+  return Array.from(new Set(strippedSeparators.split(''))).sort();
+}
+
 // 1. Import Daftar Siswa (Kolom Excel: Presensi, Nama, Kelas)
 export async function parseStudentsExcel(file: File): Promise<Omit<Student, 'id'>[]> {
   const data = await file.arrayBuffer();
-  const wb = XLSX.read(data);
+  const wb = XLSX.read(data, { type: 'array' });
   const sheet = wb.Sheets[wb.SheetNames[0]];
   const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet);
 
-  return rows.map((row, idx) => ({
-    presensi: String(row.Presensi || row.PRESENSI || row.No || row.NO || idx + 1)
-      .trim()
-      .padStart(2, '0')
-      .slice(0, 20),
-    nama: String(row.Nama || row.NAMA || 'Tanpa Nama')
-      .trim()
-      .slice(0, 120),
-    kelas: String(row.Kelas || row.KELAS || 'XI-A')
-      .trim()
-      .slice(0, 50),
-  }));
+  return rows
+    .filter((row) => {
+      const nama = String(row.Nama || row.NAMA || row['Nama Siswa'] || row['NAMA SISWA'] || '').trim();
+      return Boolean(nama);
+    })
+    .map((row, idx) => ({
+      presensi: String(
+        row.Presensi || row.PRESENSI || row['No. Presensi'] || row.No || row.NO || idx + 1
+      )
+        .trim()
+        .padStart(2, '0')
+        .slice(0, 20),
+      nama: String(row.Nama || row.NAMA || row['Nama Siswa'] || row['NAMA SISWA'] || 'Tanpa Nama')
+        .trim()
+        .slice(0, 120),
+      kelas: String(row.Kelas || row.KELAS || row['Kelas / Rombel'] || row.Rombel || 'XI-A')
+        .trim()
+        .slice(0, 50),
+    }));
 }
 
-// 2. Upload Kunci Jawaban dari Excel (Otomatis deteksi Mapel, Kelas, Nama Ujian, No, Kunci, Bobot)
+// 2. Upload Kunci Jawaban dari Excel / CSV (Tahan terhadap judul di atas tabel, variasi nama kolom, baris kosong, desimal koma, dan urutan kolom bebas)
 export async function parseAnswerKeyExcel(
   file: File,
   defaultWeightPG = 2,
@@ -36,108 +110,303 @@ export async function parseAnswerKeyExcel(
   detectedNamaUjian?: string;
 }> {
   const data = await file.arrayBuffer();
-  const wb = XLSX.read(data);
-  const sheet = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet);
+  const wb = XLSX.read(data, { type: 'array' });
 
-  let detectedMapel: string | undefined;
-  let detectedKelas: string | undefined;
-  let detectedNamaUjian: string | undefined;
-
-  const kunciMap: Record<string, QuestionKey> = {};
-  rows.slice(0, 40).forEach((row, idx) => {
-    if (!detectedMapel) {
-      const rawMapel =
-        row['Mata Pelajaran'] ||
-        row['MATA PELAJARAN'] ||
-        row.Mapel ||
-        row.MAPEL ||
-        row.Pelajaran ||
-        row.PELAJARAN;
-      if (rawMapel && String(rawMapel).trim()) {
-        detectedMapel = String(rawMapel).trim();
-      }
-    }
-    if (!detectedKelas) {
-      const rawKelas = row.Kelas || row.KELAS || row['Kelas / Rombel'] || row.Rombel || row.ROMBEL;
-      if (rawKelas && String(rawKelas).trim()) {
-        detectedKelas = String(rawKelas).trim();
-      }
-    }
-    if (!detectedNamaUjian) {
-      const rawUjian =
-        row['Nama Ujian'] ||
-        row['NAMA UJIAN'] ||
-        row['Paket Ujian'] ||
-        row['PAKET UJIAN'] ||
-        row.Ujian ||
-        row.UJIAN;
-      if (rawUjian && String(rawUjian).trim()) {
-        detectedNamaUjian = String(rawUjian).trim();
-      }
-    }
-
-    const no = String(
-      row.No || row.NO || row.Nomor || row.NOMOR || row['No Soal'] || row['No. Soal'] || idx + 1
-    ).trim();
-    const raw = String(
-      row.Kunci ||
-        row.KUNCI ||
-        row['Kunci Jawaban'] ||
-        row['KUNCI JAWABAN'] ||
-        row.Jawaban ||
-        row.JAWABAN ||
-        'A'
-    )
-      .toUpperCase()
-      .replace(/[^A-E]/g, '');
-    const answers = Array.from(new Set(raw.split('')));
-    const rawType = String(
-      row.Tipe || row.TIPE || row.Jenis || row.JENIS || row['Tipe Soal'] || ''
-    )
-      .trim()
-      .toUpperCase();
-    const isPgk =
-      answers.length > 1 ||
-      rawType === 'MA' ||
-      rawType === 'PGK' ||
-      rawType.includes('KOMPLEKS') ||
-      rawType.includes('MULTIPLE ANSWER');
-    const customWeight = Number(row.Bobot || row.BOBOT || row.Skor || row.SKOR);
-
-    kunciMap[no] = {
-      type: isPgk ? 'PGK' : 'PG',
-      answers: answers.length > 0 ? answers : ['A'],
-      weight: customWeight > 0 ? customWeight : isPgk ? defaultWeightPGK : defaultWeightPG,
-    };
-  });
-
-  // Jika di Excel tidak ada bobot khusus atau total bobot belum pas 100 karena jumlah soal berubah, sesuaikan otomatis agar Pas 100
-  const keysList = Object.values(kunciMap);
-  const totalQ = keysList.length;
-  const pgkCount = keysList.filter((k) => k.type === 'PGK').length;
-  const currentMax = keysList.reduce((acc, k) => acc + (k.weight || 0), 0);
-  const hasExplicitCustomBobot = rows.some(
-    (r) => Number(r.Bobot || r.BOBOT || r.Skor || r.SKOR) > 0
-  );
-  if (totalQ > 0 && !hasExplicitCustomBobot && Math.abs(currentMax - 100) > 0.1) {
-    const bestPreset = analyzeWeightCombinationsFor100(totalQ, pgkCount)[0];
-    if (bestPreset) {
-      Object.keys(kunciMap).forEach((no) => {
-        const item = kunciMap[no];
-        item.weight =
-          item.type === 'PGK' ? bestPreset.bobotPGK : bestPreset.bobotMC;
-      });
-    }
+  if (!wb.SheetNames || wb.SheetNames.length === 0) {
+    throw new Error('File Excel kosong atau tidak memiliki sheet data.');
   }
 
-  return {
-    kunciMap,
-    jumlahSoal: Object.keys(kunciMap).length,
-    detectedMapel,
-    detectedKelas,
-    detectedNamaUjian,
+  // Pilih sheet yang benar (lewati sheet "Panduan" / "Petunjuk" jika ada)
+  const candidateSheetNames = [
+    ...wb.SheetNames.filter((n) => !/panduan|petunjuk|guide|info/i.test(n)),
+    ...wb.SheetNames.filter((n) => /panduan|petunjuk|guide|info/i.test(n)),
+  ];
+
+  const HEADER_ALIASES = {
+    no: new Set(['no', 'nomor', 'nosoal', 'nomorsoal', 'soal', 'number', 'num']),
+    kunci: new Set([
+      'kunci',
+      'kuncijawaban',
+      'jawaban',
+      'jawabanbenar',
+      'kuncisoal',
+      'answer',
+      'key',
+      'answerkey',
+    ]),
+    tipe: new Set([
+      'tipe',
+      'tipesoal',
+      'jenis',
+      'jenissoal',
+      'type',
+      'bentuk',
+      'bentuksoal',
+      'pgpgk',
+      'mcma',
+    ]),
+    bobot: new Set(['bobot', 'bobotsoal', 'bobotpersen', 'skor', 'poin', 'nilai', 'weight']),
+    mapel: new Set([
+      'matapelajaran',
+      'mapel',
+      'pelajaran',
+      'subject',
+      'namamapel',
+      'bidangstudi',
+    ]),
+    kelas: new Set(['kelas', 'kelasrombel', 'rombel', 'class', 'tingkat']),
+    ujian: new Set(['namaujian', 'paketujian', 'ujian', 'jenisujian', 'exam', 'judulujian']),
   };
+
+  let bestResult: {
+    kunciMap: Record<string, QuestionKey>;
+    jumlahSoal: number;
+    detectedMapel?: string;
+    detectedKelas?: string;
+    detectedNamaUjian?: string;
+  } | null = null;
+
+  for (const sheetName of candidateSheetNames) {
+    const sheet = wb.Sheets[sheetName];
+    if (!sheet) continue;
+
+    const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      defval: '',
+      blankrows: false,
+    });
+    if (!matrix || matrix.length === 0) continue;
+
+    let detectedMapel: string | undefined;
+    let detectedKelas: string | undefined;
+    let detectedNamaUjian: string | undefined;
+
+    // 1. Cari baris header di 15 baris pertama
+    let headerRowIndex = -1;
+    let colNo = -1;
+    let colKunci = -1;
+    let colTipe = -1;
+    let colBobot = -1;
+    let colMapel = -1;
+    let colKelas = -1;
+    let colUjian = -1;
+
+    const scanLimit = Math.min(matrix.length, 15);
+    for (let r = 0; r < scanLimit; r++) {
+      const row = matrix[r] || [];
+      let tmpNo = -1;
+      let tmpKunci = -1;
+      let tmpTipe = -1;
+      let tmpBobot = -1;
+      let tmpMapel = -1;
+      let tmpKelas = -1;
+      let tmpUjian = -1;
+
+      row.forEach((cell, cIdx) => {
+        const norm = normalizeHeaderKey(cell);
+        if (!norm) return;
+        if (tmpNo < 0 && HEADER_ALIASES.no.has(norm)) tmpNo = cIdx;
+        else if (tmpKunci < 0 && HEADER_ALIASES.kunci.has(norm)) tmpKunci = cIdx;
+        else if (tmpTipe < 0 && HEADER_ALIASES.tipe.has(norm)) tmpTipe = cIdx;
+        else if (tmpBobot < 0 && HEADER_ALIASES.bobot.has(norm)) tmpBobot = cIdx;
+        else if (tmpMapel < 0 && HEADER_ALIASES.mapel.has(norm)) tmpMapel = cIdx;
+        else if (tmpKelas < 0 && HEADER_ALIASES.kelas.has(norm)) tmpKelas = cIdx;
+        else if (tmpUjian < 0 && HEADER_ALIASES.ujian.has(norm)) tmpUjian = cIdx;
+      });
+
+      // Header dianggap valid jika minimal menemukan kolom Kunci, atau (kolom No + kolom Tipe/Bobot)
+      if (tmpKunci >= 0 || (tmpNo >= 0 && (tmpTipe >= 0 || tmpBobot >= 0))) {
+        headerRowIndex = r;
+        colNo = tmpNo;
+        colKunci = tmpKunci;
+        colTipe = tmpTipe;
+        colBobot = tmpBobot;
+        colMapel = tmpMapel;
+        colKelas = tmpKelas;
+        colUjian = tmpUjian;
+        break;
+      }
+
+      // Cek metadata di baris atas tabel (misal: ["Mata Pelajaran", "Fisika"] atau "Mata Pelajaran: Fisika")
+      for (let c = 0; c < row.length; c++) {
+        const cellStr = String(row[c] ?? '').trim();
+        if (!cellStr) continue;
+        const colonMatch = cellStr.match(/^(mata pelajaran|mapel|kelas|rombel|nama ujian|ujian)\s*[:=]\s*(.+)$/i);
+        if (colonMatch) {
+          const k = normalizeHeaderKey(colonMatch[1]);
+          const v = colonMatch[2].trim();
+          if (v) {
+            if (!detectedMapel && HEADER_ALIASES.mapel.has(k)) detectedMapel = v;
+            if (!detectedKelas && HEADER_ALIASES.kelas.has(k)) detectedKelas = v;
+            if (!detectedNamaUjian && HEADER_ALIASES.ujian.has(k)) detectedNamaUjian = v;
+          }
+          continue;
+        }
+        const normCell = normalizeHeaderKey(cellStr);
+        const nextVal = String(row[c + 1] ?? '').trim().replace(/^[:=]\s*/, '');
+        if (nextVal) {
+          if (!detectedMapel && HEADER_ALIASES.mapel.has(normCell)) detectedMapel = nextVal;
+          if (!detectedKelas && HEADER_ALIASES.kelas.has(normCell)) detectedKelas = nextVal;
+          if (!detectedNamaUjian && HEADER_ALIASES.ujian.has(normCell)) detectedNamaUjian = nextVal;
+        }
+      }
+    }
+
+    // Jika header tidak ditemukan, cek mode tabel polos tanpa header (Kolom 0 = Nomor 1..40, Kolom 1 = Kunci A-E)
+    const startRow = headerRowIndex >= 0 ? headerRowIndex + 1 : 0;
+    if (headerRowIndex < 0) {
+      colNo = 0;
+      colKunci = 1;
+    } else if (colKunci < 0) {
+      // Header punya kolom No tetapi kolom Kunci bernama unik -> pilih kolom pertama setelah No/Tipe yang berisi huruf A-E
+      for (let c = 0; c < (matrix[headerRowIndex]?.length || 0); c++) {
+        if (c === colNo || c === colTipe || c === colBobot || c === colMapel || c === colKelas || c === colUjian) {
+          continue;
+        }
+        const sampleValid = matrix
+          .slice(startRow, startRow + 5)
+          .some((r) => extractValidAnswers(r[c]).length > 0);
+        if (sampleValid) {
+          colKunci = c;
+          break;
+        }
+      }
+    }
+
+    if (colKunci < 0) continue;
+
+    interface ParsedKeyRow {
+      qNo: number;
+      key: QuestionKey;
+      hasCustomWeight: boolean;
+    }
+
+    const parsedRows: ParsedKeyRow[] = [];
+    let autoSeqNo = 1;
+
+    for (let r = startRow; r < matrix.length; r++) {
+      const row = matrix[r] || [];
+      if (row.every((c) => String(c ?? '').trim() === '')) continue;
+
+      // Baca metadata dari kolom tabel (biasanya terisi di baris soal pertama)
+      if (!detectedMapel && colMapel >= 0) {
+        const v = String(row[colMapel] ?? '').trim();
+        if (v) detectedMapel = v;
+      }
+      if (!detectedKelas && colKelas >= 0) {
+        const v = String(row[colKelas] ?? '').trim();
+        if (v) detectedKelas = v;
+      }
+      if (!detectedNamaUjian && colUjian >= 0) {
+        const v = String(row[colUjian] ?? '').trim();
+        if (v) detectedNamaUjian = v;
+      }
+
+      const answers = extractValidAnswers(row[colKunci]);
+      // Lewati baris kosong / baris keterangan / baris total yang tidak punya kunci A-E valid
+      if (answers.length === 0) continue;
+
+      let qNo: number | null = null;
+      if (colNo >= 0) {
+        const rawNoCell = row[colNo];
+        if (String(rawNoCell ?? '').trim() !== '') {
+          qNo = extractQuestionNumber(rawNoCell);
+          if (qNo === null) {
+            // Baris ringkasan seperti "Total" di kolom No
+            continue;
+          }
+        }
+      }
+      if (qNo === null) {
+        qNo = autoSeqNo;
+      }
+      autoSeqNo = Math.max(autoSeqNo + 1, qNo + 1);
+      if (qNo < 1 || qNo > 40) continue;
+
+      const rawType =
+        colTipe >= 0
+          ? String(row[colTipe] ?? '')
+              .trim()
+              .toUpperCase()
+          : '';
+      const isPgk =
+        answers.length > 1 ||
+        rawType === 'MA' ||
+        rawType === 'PGK' ||
+        rawType.includes('KOMPLEK') ||
+        rawType.includes('MULTIPLE') ||
+        rawType.includes('GANDA');
+
+      const parsedWeight = colBobot >= 0 ? parseFlexibleNumber(row[colBobot]) : NaN;
+      const hasCustomWeight = Number.isFinite(parsedWeight) && parsedWeight > 0;
+
+      parsedRows.push({
+        qNo,
+        hasCustomWeight,
+        key: {
+          type: isPgk ? 'PGK' : 'PG',
+          answers,
+          weight: hasCustomWeight ? parsedWeight : isPgk ? defaultWeightPGK : defaultWeightPG,
+        },
+      });
+    }
+
+    if (parsedRows.length === 0) continue;
+
+    // Urutkan berdasarkan nomor soal & hapus duplikat nomor (ambil entri terakhir jika ada duplikat)
+    const dedupMap = new Map<number, ParsedKeyRow>();
+    for (const item of parsedRows) {
+      dedupMap.set(item.qNo, item);
+    }
+    const sortedEntries = Array.from(dedupMap.values())
+      .sort((a, b) => a.qNo - b.qNo)
+      .slice(0, 40);
+
+    // Susun kunciMap berurutan 1..N agar selalu selaras dengan jumlahSoal & tidak ada lubang nomor
+    const kunciMap: Record<string, QuestionKey> = {};
+    let hasAnyCustomWeight = false;
+    sortedEntries.forEach((entry, idx) => {
+      const normalizedNo = String(idx + 1);
+      kunciMap[normalizedNo] = { ...entry.key };
+      if (entry.hasCustomWeight) hasAnyCustomWeight = true;
+    });
+
+    const keysList = Object.values(kunciMap);
+    const totalQ = keysList.length;
+    const pgkCount = keysList.filter((k) => k.type === 'PGK').length;
+    const currentMax = keysList.reduce((acc, k) => acc + (k.weight || 0), 0);
+
+    // Jika di Excel tidak ada bobot khusus atau total bobot belum pas 100, sesuaikan otomatis agar Pas 100
+    if (totalQ > 0 && (!hasAnyCustomWeight || Math.abs(currentMax - 100) > 0.5)) {
+      if (!hasAnyCustomWeight) {
+        const bestPreset = analyzeWeightCombinationsFor100(totalQ, pgkCount)[0];
+        if (bestPreset) {
+          Object.keys(kunciMap).forEach((no) => {
+            const item = kunciMap[no];
+            item.weight =
+              item.type === 'PGK' ? bestPreset.bobotPGK : bestPreset.bobotMC;
+          });
+        }
+      }
+    }
+
+    bestResult = {
+      kunciMap,
+      jumlahSoal: totalQ,
+      detectedMapel,
+      detectedKelas,
+      detectedNamaUjian,
+    };
+    break;
+  }
+
+  if (!bestResult || bestResult.jumlahSoal === 0) {
+    throw new Error(
+      'Data kunci jawaban tidak ditemukan di file Excel. Pastikan terdapat kolom "No" dan "Kunci" berisi huruf A–E (contoh: A, B, AC, BDE).'
+    );
+  }
+
+  return bestResult;
 }
 
 // 3. Download Rekap Nilai ke Excel (.xlsx) dikelompokkan per Mata Pelajaran & Kelas lengkap dengan rincian per butir soal
@@ -234,6 +503,7 @@ export function downloadStudentTemplateExcel() {
     { Presensi: '06', Nama: 'Farhan Maulana', Kelas: 'XI-B' },
   ];
   const ws = XLSX.utils.json_to_sheet(sampleRows);
+  ws['!cols'] = [{ wch: 12 }, { wch: 28 }, { wch: 16 }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Daftar Siswa');
   XLSX.writeFile(wb, 'Template_Daftar_Siswa.xlsx');
@@ -314,14 +584,11 @@ export function analyzeWeightCombinationsFor100(
   const candidates: ScoredCandidate[] = [];
   const seenPctKeys = new Set<string>();
 
-  // 1. Cari pembagian persentase bulat (misal 70% : 30%, 75% : 25%, 60% : 40%, 80% : 20%, dll.)
-  // yang menghasilkan bobot per soal paling bulat & proporsional (bobot per soal PGK >= PG Biasa)
   for (let pctMC = 30; pctMC <= 90; pctMC += 1) {
     const pctPGK = 100 - pctMC;
     const rawWMC = pctMC / P;
     const rawWPGK = pctPGK / M;
 
-    // Bobot per 1 soal PG Kompleks idealnya >= bobot per 1 soal PG Biasa
     if (rawWPGK < rawWMC || rawWPGK > rawWMC * 6.5) continue;
 
     const mcIsInt = Math.abs(rawWMC - Math.round(rawWMC)) < 1e-5;
@@ -344,7 +611,6 @@ export function analyzeWeightCombinationsFor100(
     if (pctMC % 10 === 0) score += 120;
     else if (pctMC % 5 === 0) score += 80;
 
-    // Prioritaskan rasio bobot per soal PGK : PG Biasa di sekitar 2x - 3x (standar ujian sekolah)
     const ratio = rawWPGK / rawWMC;
     score += Math.max(0, 150 - Math.abs(ratio - 2.5) * 35);
 
@@ -386,7 +652,6 @@ export function analyzeWeightCombinationsFor100(
   candidates.sort((a, b) => b.score - a.score);
   const results = candidates.slice(0, 4).map((c) => c.preset);
 
-  // Pastikan pilihan persentase populer (70:30, 75:25, 80:20, 60:40) selalu tersedia jika belum ada 4 opsi
   const standardSplits = [
     { pctMC: 70, pctPGK: 30 },
     { pctMC: 75, pctPGK: 25 },
@@ -453,7 +718,30 @@ export function downloadAnswerKeyTemplateExcel() {
     { No: 25, Tipe: 'MA', Kunci: 'ACE', Bobot: 8, 'Mata Pelajaran': '', Kelas: '', 'Nama Ujian': '' },
   ];
   const ws = XLSX.utils.json_to_sheet(sampleRows);
+  ws['!cols'] = [
+    { wch: 6 },
+    { wch: 8 },
+    { wch: 10 },
+    { wch: 9 },
+    { wch: 24 },
+    { wch: 18 },
+    { wch: 24 },
+  ];
+
+  const guideRows = [
+    { Kolom: 'No', Keterangan: 'Nomor urut soal (1 sampai maksimal 40). Boleh hapus baris di bawah jika soal lebih sedikit, atau tambah hingga 40.' },
+    { Kolom: 'Tipe', Keterangan: 'Isi "MC" / "PG" untuk Pilihan Ganda Biasa, atau "MA" / "PGK" untuk Pilihan Ganda Kompleks.' },
+    { Kolom: 'Kunci', Keterangan: 'Isi huruf A–E. Untuk PG Biasa isi 1 huruf (misal: A). Untuk PG Kompleks isi lebih dari 1 huruf (misal: AC atau A, C atau BDE).' },
+    { Kolom: 'Bobot', Keterangan: 'Opsional. Boleh dikosongkan agar sistem otomatis mengatur persentase bobot pas 100%, atau isi angka (koma/titik didukung, misal 2,5).' },
+    { Kolom: 'Mata Pelajaran', Keterangan: 'Cukup diisi di baris No 1. Jika diunggah langsung ke paket ujian tertentu, otomatis memperbarui paket ujian tersebut.' },
+    { Kolom: 'Kelas', Keterangan: 'Cukup diisi di baris No 1. Boleh lebih dari 1 kelas dipisahkan koma (misal: Kelas 10A, Kelas 10B).' },
+    { Kolom: 'Nama Ujian', Keterangan: 'Cukup diisi di baris No 1 (misal: PAS Semester Ganjil).' },
+  ];
+  const wsGuide = XLSX.utils.json_to_sheet(guideRows);
+  wsGuide['!cols'] = [{ wch: 18 }, { wch: 92 }];
+
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Kunci Jawaban LJK');
+  XLSX.utils.book_append_sheet(wb, wsGuide, 'Panduan Pengisian');
   XLSX.writeFile(wb, 'Template_Kunci_Jawaban_LJK.xlsx');
 }

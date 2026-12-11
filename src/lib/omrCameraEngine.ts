@@ -1609,15 +1609,16 @@ export function processCameraFrame(
   students: Student[],
   sensitivity: OmrSensitivity = 'sangat_peka',
   allExams: Exam[] = [],
-  fallbackQrPayload?: QrIdentityPayload | null
+  fallbackQrPayload?: QrIdentityPayload | null,
+  skipQrDecode = false
 ): ScanResult {
   const rawCtx = canvas.getContext('2d', { willReadFrequently: true })!;
   const anchorCheck = detectFourAnchors(rawCtx, canvas.width, canvas.height);
 
-  // 1. Jika QR sudah terbaca di live preview / BarcodeDetector, lewati scan ulang (0ms!).
-  // Jika belum dan 4 anchor terkunci, lakukan High-Res Homography QR Warp langsung dari sumber asli (paling tajam & cepat).
-  let highResAnchorQr: QrIdentityPayload | null = fallbackQrPayload || null;
+  // 1. Mode Cepat (Identitas ditentukan guru): lewati seluruh pembacaan QR agar pemrosesan nilai instan (< 30ms)!
+  let highResAnchorQr: QrIdentityPayload | null = skipQrDecode ? null : fallbackQrPayload || null;
   if (
+    !skipQrDecode &&
     !highResAnchorQr &&
     anchorCheck.locked &&
     anchorCheck.corners.tl &&
@@ -1633,9 +1634,10 @@ export function processCameraFrame(
     });
   }
 
-  // Hanya jalankan scan unwarped jika 4 sudut belum terkunci dan QR belum terbaca
-  const unwarpedQrCandidate: QrIdentityPayload | null =
-    highResAnchorQr || (!anchorCheck.locked ? decodeLjkQrCode(canvas, false) : null);
+  // Hanya jalankan scan unwarped jika tidak skipQrDecode, 4 sudut belum terkunci, dan QR belum terbaca
+  const unwarpedQrCandidate: QrIdentityPayload | null = skipQrDecode
+    ? null
+    : highResAnchorQr || (!anchorCheck.locked ? decodeLjkQrCode(canvas, false) : null);
 
   // 2. Jika 4 anchor sudut terdeteksi, luruskan perspektif ke 1050x742 agar posisi bulatan 100% presisi
   if (
@@ -1665,11 +1667,12 @@ export function processCameraFrame(
   const w = canvas.width;
   const h = canvas.height;
 
-  // 3. Fallback terakhir pada citra warped hanya jika langkah 1 belum menemukan QR
-  const qrPayload =
-    highResAnchorQr ||
-    unwarpedQrCandidate ||
-    (anchorCheck.locked ? decodeLjkQrCode(canvas, true) : null);
+  // 3. Fallback terakhir pada citra warped hanya jika tidak skipQrDecode dan langkah 1 belum menemukan QR
+  const qrPayload = skipQrDecode
+    ? null
+    : highResAnchorQr ||
+      unwarpedQrCandidate ||
+      (anchorCheck.locked ? decodeLjkQrCode(canvas, true) : null);
 
   let student: Student | undefined;
   let qrRead = false;

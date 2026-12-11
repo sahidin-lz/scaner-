@@ -240,7 +240,12 @@ function loadCachedExams(): Exam[] {
     const raw = localStorage.getItem('evalscan_local_exams');
     if (raw) {
       const parsed = JSON.parse(raw) as Exam[];
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+    const vaultRaw = localStorage.getItem('evalscan_exams_safety_vault');
+    if (vaultRaw) {
+      const vaultParsed = JSON.parse(vaultRaw) as Exam[];
+      if (Array.isArray(vaultParsed) && vaultParsed.length > 0) return vaultParsed;
     }
   } catch {
     // Abaikan error storage
@@ -251,6 +256,9 @@ function loadCachedExams(): Exam[] {
 function saveCachedExams(list: Exam[]) {
   try {
     localStorage.setItem('evalscan_local_exams', JSON.stringify(list));
+    if (list.length > 0) {
+      localStorage.setItem('evalscan_exams_safety_vault', JSON.stringify(list));
+    }
   } catch {
     // Abaikan jika kuota localStorage penuh
   }
@@ -557,6 +565,144 @@ export default function App() {
     setTimeout(() => {
       setBanner((prev) => (prev?.text === text ? null : prev));
     }, 4500);
+  }
+
+  function handleExportExamsBackup() {
+    const source = exams.length > 0 ? exams : loadCachedExams();
+    if (source.length === 0) {
+      showNotification('Belum ada paket ujian untuk di-backup.', 'warning');
+      return;
+    }
+    const payload = {
+      app: 'EvalScan LJK',
+      exportedAt: new Date().toISOString(),
+      exams: source,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Backup_Paket_Ujian_EvalScan_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showNotification(`Backup ${source.length} paket ujian berhasil diunduh (.json)!`);
+  }
+
+  async function handleImportExamsBackup(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setLoading(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as { exams?: Exam[] } | Exam[];
+      const rawList = Array.isArray(parsed) ? parsed : parsed?.exams;
+      if (!Array.isArray(rawList) || rawList.length === 0) {
+        showNotification('File backup tidak berisi paket ujian yang valid.', 'warning');
+        return;
+      }
+      const validList = rawList.filter(
+        (ex) => ex && ex.mapel && ex.kelas && ex.kunciJawaban && Object.keys(ex.kunciJawaban).length > 0
+      );
+      if (validList.length === 0) {
+        showNotification('Tidak ada paket ujian valid ditemukan di file backup.', 'warning');
+        return;
+      }
+
+      const normalizedList: Exam[] = [];
+      const CHUNK = 200;
+      for (let i = 0; i < validList.length; i += CHUNK) {
+        const chunk = validList.slice(i, i + CHUNK);
+        const batch = writeBatch(db);
+        for (const ex of chunk) {
+          const { id: cleanId, payload } = sanitizeExamForCloud(ex, activeOwnerId);
+          batch.set(doc(db, 'exams', cleanId), payload);
+          normalizedList.push({
+            id: cleanId,
+            namaUjian: payload.namaUjian,
+            mapel: payload.mapel,
+            kelas: payload.kelas,
+            jumlahSoal: payload.jumlahSoal,
+            kapasitasLjk: payload.kapasitasLjk,
+            kunciJawaban: payload.kunciJawaban,
+          });
+        }
+        await batch.commit();
+      }
+
+      setExams((prev) => {
+        const map = new Map<string, Exam>(prev.map((item) => [item.id, item]));
+        for (const item of normalizedList) {
+          map.set(item.id, item);
+        }
+        const next = Array.from(map.values());
+        saveCachedExams(next);
+        return next;
+      });
+      setSelectedExamId(normalizedList[0].id);
+      showNotification(
+        `Berhasil memulihkan ${normalizedList.length} paket ujian ke Cloud Firebase & semua perangkat!`
+      );
+    } catch {
+      showNotification('Gagal membaca file backup (.json). Pastikan format file benar.', 'warning');
+    } finally {
+      setLoading(false);
+      e.target.value = '';
+    }
+  }
+
+  async function handleForceSyncExamsToCloud() {
+    setLoading(true);
+    try {
+      const localList = exams.length > 0 ? exams : loadCachedExams();
+      const serverSnap = await getDocs(
+        query(collection(db, 'exams'), where('schoolId', '==', SCHOOL_ID))
+      );
+      const serverExams: Exam[] = serverSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<Exam, 'id'>),
+      }));
+      const serverIds = new Set(serverExams.map((e) => e.id));
+      const missingInCloud = localList.filter(
+        (ex) => ex && ex.id && ex.mapel && ex.kelas && ex.kunciJawaban && !serverIds.has(ex.id)
+      );
+
+      if (missingInCloud.length > 0) {
+        const CHUNK = 200;
+        for (let i = 0; i < missingInCloud.length; i += CHUNK) {
+          const chunk = missingInCloud.slice(i, i + CHUNK);
+          const batch = writeBatch(db);
+          for (const ex of chunk) {
+            const { id: cleanId, payload } = sanitizeExamForCloud(ex, activeOwnerId);
+            batch.set(doc(db, 'exams', cleanId), payload);
+          }
+          await batch.commit();
+        }
+        const merged = [...serverExams, ...missingInCloud];
+        setExams(merged);
+        saveCachedExams(merged);
+        showNotification(
+          `Berhasil menyinkronkan ${missingInCloud.length} paket ujian ke Cloud Firebase!`
+        );
+      } else if (serverExams.length > 0) {
+        setExams(serverExams);
+        saveCachedExams(serverExams);
+        showNotification(`Sinkronisasi selesai: ${serverExams.length} paket ujian aktif di Cloud Firebase.`);
+      } else {
+        showNotification(
+          'Saat ini belum ada paket ujian di Cloud Firebase maupun cache perangkat ini. Silakan buat paket baru atau impor file Backup (.json).',
+          'warning'
+        );
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'exams');
+      showNotification('Gagal menyinkronkan ke Cloud Firebase. Periksa koneksi internet.', 'warning');
+    } finally {
+      setLoading(false);
+    }
   }
 
   useEffect(() => {
@@ -2538,6 +2684,9 @@ export default function App() {
             buildFallbackClassStudents={buildFallbackClassStudents}
             showNotification={showNotification}
             openMapIdentityTrigger={mapIdentityModalTrigger}
+            onExportExamsBackup={handleExportExamsBackup}
+            onImportExamsBackup={handleImportExamsBackup}
+            onForceSyncExamsToCloud={handleForceSyncExamsToCloud}
           />
         )}
 

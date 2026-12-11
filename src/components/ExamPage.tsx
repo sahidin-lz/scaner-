@@ -12,6 +12,8 @@ import {
   Users,
   SlidersHorizontal,
   Printer,
+  Upload,
+  RefreshCw,
 } from 'lucide-react';
 import {
   generateTwoInOneLJKPdf,
@@ -77,6 +79,9 @@ interface Props {
   buildFallbackClassStudents: (kelasLabel: string, count: number) => Student[];
   showNotification: (text: string, type?: 'success' | 'warning') => void;
   openMapIdentityTrigger?: number;
+  onExportExamsBackup?: () => void;
+  onImportExamsBackup?: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
+  onForceSyncExamsToCloud?: () => Promise<void>;
 }
 
 export default function ExamPage({
@@ -130,6 +135,9 @@ export default function ExamPage({
   buildFallbackClassStudents,
   showNotification,
   openMapIdentityTrigger,
+  onExportExamsBackup,
+  onImportExamsBackup,
+  onForceSyncExamsToCloud,
 }: Props) {
   // Modal membuat / mengedit paket ujian & upload kunci otomatis
   const [showKeyFormModal, setShowKeyFormModal] = useState(false);
@@ -851,6 +859,34 @@ export default function ExamPage({
             <Plus className="w-3.5 h-3.5 shrink-0" />
             <span>Paket Ujian Baru</span>
           </button>
+
+          {onExportExamsBackup && exams.length > 0 && (
+            <button
+              type="button"
+              onClick={onExportExamsBackup}
+              className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Simpan cadangan semua paket ujian ke file (.json)"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>Backup</span>
+            </button>
+          )}
+
+          {onImportExamsBackup && (
+            <label
+              className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Pulihkan paket ujian dari file Backup (.json)"
+            >
+              <Upload className="w-3.5 h-3.5 shrink-0" />
+              <span>Pulihkan</span>
+              <input
+                type="file"
+                accept=".json,application/json"
+                onChange={onImportExamsBackup}
+                className="hidden"
+              />
+            </label>
+          )}
         </div>
       </div>
 
@@ -861,7 +897,7 @@ export default function ExamPage({
             Belum Ada Paket Ujian Tersimpan
           </p>
           <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-            Buat paket ujian baru atau upload file Excel kunci jawaban LJK otomatis untuk mulai memindai.
+            Buat paket ujian baru, upload file Excel kunci jawaban LJK, atau pulihkan dari file Backup (.json).
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             <button
@@ -875,6 +911,31 @@ export default function ExamPage({
               <Plus className="w-4 h-4" />
               Buat Paket Ujian / Upload Kunci
             </button>
+
+            {onForceSyncExamsToCloud && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={onForceSyncExamsToCloud}
+                className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 border border-slate-300 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                Sinkronkan Cloud Firebase
+              </button>
+            )}
+
+            {onImportExamsBackup && (
+              <label className="px-4 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                Impor File Backup (.json)
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={onImportExamsBackup}
+                  className="hidden"
+                />
+              </label>
+            )}
           </div>
         </div>
       ) : (

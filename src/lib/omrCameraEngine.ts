@@ -67,13 +67,36 @@ const HIST_BINS = new Uint16Array(256);
 
 export function parseQrIdentityJson(rawText?: string | null): QrIdentityPayload | null {
   if (!rawText) return null;
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+
+  // Format baru super ringkas (L1|<presensi>|<kelas>|<nama>|<mapel>|<jml>) — QR modul besar & instan terbaca HP
+  if (trimmed.startsWith('L1|')) {
+    const parts = trimmed.split('|');
+    const prs = (parts[1] || '').trim();
+    const kls = (parts[2] || '').trim();
+    const nm = (parts[3] || '').trim();
+    const mpl = (parts[4] || '').trim();
+    const jmlNum = Number(parts[5]);
+    if (prs || nm || kls) {
+      return {
+        prs: prs || undefined,
+        kls: kls || undefined,
+        nm: nm || undefined,
+        mpl: mpl || undefined,
+        jml: Number.isFinite(jmlNum) && jmlNum > 0 ? jmlNum : undefined,
+      };
+    }
+  }
+
+  // Format lama JSON LJK (tetap didukung penuh untuk lembar yang sudah dicetak sebelumnya)
   try {
-    const parsed = JSON.parse(rawText);
+    const parsed = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object' && (parsed.nm || parsed.prs || parsed.sId || parsed.kls)) {
       return parsed as QrIdentityPayload;
     }
   } catch {
-    // Abaikan jika bukan JSON LJK
+    // Abaikan jika bukan QR identitas LJK
   }
   return null;
 }
@@ -217,78 +240,69 @@ function decodeQrFromCroppedCanvas(
   const parsedSharp = parseQrIdentityJson(sharpQr?.data);
   if (parsedSharp) return parsedSharp;
 
-  // Pass 1: Local Adaptive Block Thresholding (multi-window & multi-bias)
-  // Sangat ampuh untuk foto LJK di HP dengan kontras abu-abu / bayangan tangan miring
-  const winRadii = [
-    Math.max(7, Math.round(Math.min(w, h) * 0.048)),
-    Math.max(10, Math.round(Math.min(w, h) * 0.068)),
-  ];
-  const localBiases = [0.91, 0.85, 0.95, 0.80];
+  // Pass 1: Local Adaptive Block Thresholding cepat (1 ukuran jendela optimal x 2 bias -> 4x lebih cepat!)
+  const winRadius = Math.max(7, Math.round(Math.min(w, h) * 0.052));
+  const localBiases = [0.90, 0.82];
 
-  for (const winRadius of winRadii) {
-    for (const bias of localBiases) {
-      for (let y = 0; y < h; y++) {
-        const rowOff = y * w;
-        const y0 = Math.max(0, y - winRadius);
-        const y1 = Math.min(h - 1, y + winRadius);
-        const iy0 = y0 * (w + 1);
-        const iy1 = (y1 + 1) * (w + 1);
-        const boxH = y1 - y0 + 1;
-
-        for (let x = 0; x < w; x++) {
-          const p = rowOff + x;
-          const i = p << 2;
-          if (x < pad || x >= w - pad || y < pad || y >= h - pad) {
-            workData[i] = 255;
-            workData[i + 1] = 255;
-            workData[i + 2] = 255;
-            workData[i + 3] = 255;
-            continue;
-          }
-          const x0 = Math.max(0, x - winRadius);
-          const x1 = Math.min(w - 1, x + winRadius);
-          const area = (x1 - x0 + 1) * boxH;
-          const sum =
-            integral[iy1 + x1 + 1] -
-            integral[iy0 + x1 + 1] -
-            integral[iy1 + x0] +
-            integral[iy0 + x0];
-          const localMean = sum / area;
-          const v = gray[p] < localMean * bias ? 0 : 255;
-          workData[i] = v;
-          workData[i + 1] = v;
-          workData[i + 2] = v;
-          workData[i + 3] = 255;
-        }
-      }
-
-      const localQr = jsQR(workData, w, h, { inversionAttempts: 'dontInvert' });
-      const parsedLocal = parseQrIdentityJson(localQr?.data);
-      if (parsedLocal) return parsedLocal;
-    }
-  }
-
-  // Pass 2: Global Contrast Stretching Thresholds dengan tepi Quiet-Zone putih
-  const globalRatios = [0.48, 0.56, 0.40, 0.64];
-  for (const ratio of globalRatios) {
-    const thresh = minG + span * ratio;
+  for (const bias of localBiases) {
     for (let y = 0; y < h; y++) {
       const rowOff = y * w;
+      const y0 = Math.max(0, y - winRadius);
+      const y1 = Math.min(h - 1, y + winRadius);
+      const iy0 = y0 * (w + 1);
+      const iy1 = (y1 + 1) * (w + 1);
+      const boxH = y1 - y0 + 1;
+
       for (let x = 0; x < w; x++) {
         const p = rowOff + x;
         const i = p << 2;
-        const isBorder = x < pad || x >= w - pad || y < pad || y >= h - pad;
-        const v = isBorder ? 255 : gray[p] < thresh ? 0 : 255;
+        if (x < pad || x >= w - pad || y < pad || y >= h - pad) {
+          workData[i] = 255;
+          workData[i + 1] = 255;
+          workData[i + 2] = 255;
+          workData[i + 3] = 255;
+          continue;
+        }
+        const x0 = Math.max(0, x - winRadius);
+        const x1 = Math.min(w - 1, x + winRadius);
+        const area = (x1 - x0 + 1) * boxH;
+        const sum =
+          integral[iy1 + x1 + 1] -
+          integral[iy0 + x1 + 1] -
+          integral[iy1 + x0] +
+          integral[iy0 + x0];
+        const localMean = sum / area;
+        const v = gray[p] < localMean * bias ? 0 : 255;
         workData[i] = v;
         workData[i + 1] = v;
         workData[i + 2] = v;
         workData[i + 3] = 255;
       }
     }
-    const binQr = jsQR(workData, w, h, { inversionAttempts: 'dontInvert' });
-    const parsedBin = parseQrIdentityJson(binQr?.data);
-    if (parsedBin) return parsedBin;
+
+    const localQr = jsQR(workData, w, h, { inversionAttempts: 'dontInvert' });
+    const parsedLocal = parseQrIdentityJson(localQr?.data);
+    if (parsedLocal) return parsedLocal;
   }
+
+  // Pass 2: Global Contrast Threshold tunggal (0.50) dengan tepi Quiet-Zone putih
+  const thresh = minG + span * 0.50;
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const p = rowOff + x;
+      const i = p << 2;
+      const isBorder = x < pad || x >= w - pad || y < pad || y >= h - pad;
+      const v = isBorder ? 255 : gray[p] < thresh ? 0 : 255;
+      workData[i] = v;
+      workData[i + 1] = v;
+      workData[i + 2] = v;
+      workData[i + 3] = 255;
+    }
+  }
+  const binQr = jsQR(workData, w, h, { inversionAttempts: 'dontInvert' });
+  const parsedBin = parseQrIdentityJson(binQr?.data);
+  if (parsedBin) return parsedBin;
 
   return null;
 }
@@ -547,9 +561,42 @@ function decodeLjkQrCode(
 }
 
 /**
- * Pre-dekode QR Siswa secara super ringan (< 8ms) langsung dari frame video live agar kamera HP tidak pernah lag/freeze:
- * Hanya memotong 1 jendela area kanan-atas pada ukuran 220x200 dengan fastMode=true.
- * Dekode penuh (multi-pass + perspective warp) dijalankan HANYA saat lembar LJK dijepret.
+ * Memotong area QR kanan-atas dari frame video/kanvas ke kanvas kerja berukuran 300x280 dengan quiet-zone putih.
+ * Dapat langsung dipakai baik oleh Hardware BarcodeDetector (< 2ms) maupun jsQR fastMode (< 6ms).
+ */
+export function drawLiveQrCropToCanvas(
+  source: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement,
+  cropStartX: number,
+  cropStartY: number,
+  cropW: number,
+  cropH: number,
+  workCanvas: HTMLCanvasElement,
+  wideMode = false
+): boolean {
+  if (cropW <= 0 || cropH <= 0) return false;
+  const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return false;
+
+  const pad = 14;
+  const targetW = wideMode ? 310 : 290;
+  const targetH = wideMode ? 290 : 270;
+  const qx = cropStartX + cropW * (wideMode ? 0.58 : 0.70);
+  const qy = cropStartY + cropH * (wideMode ? 0.04 : 0.09);
+  const qw = cropW * (wideMode ? 0.39 : 0.26);
+  const qh = cropH * (wideMode ? 0.40 : 0.28);
+
+  workCanvas.width = targetW + pad * 2;
+  workCanvas.height = targetH + pad * 2;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, workCanvas.width, workCanvas.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(source, qx, qy, qw, qh, pad, pad, targetW, targetH);
+  return true;
+}
+
+/**
+ * Pre-dekode QR Siswa secara super cepat (< 7ms) langsung dari frame video live agar identitas siswa
+ * langsung tampil otomatis di layar kamera HP tanpa membuat HP lag.
  */
 export function probeLiveQrFromVideo(
   video: HTMLVideoElement,
@@ -557,27 +604,19 @@ export function probeLiveQrFromVideo(
   cropStartY: number,
   cropW: number,
   cropH: number,
-  workCanvas: HTMLCanvasElement
+  workCanvas: HTMLCanvasElement,
+  wideMode = false
 ): QrIdentityPayload | null {
-  if (cropW <= 0 || cropH <= 0) return null;
-  const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return null;
-
-  const pad = 12;
-  const targetW = 210;
-  const targetH = 195;
-  const qx = cropStartX + cropW * 0.68;
-  const qy = cropStartY + cropH * 0.08;
-  const qw = cropW * 0.28;
-  const qh = cropH * 0.30;
-
-  workCanvas.width = targetW + pad * 2;
-  workCanvas.height = targetH + pad * 2;
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, workCanvas.width, workCanvas.height);
-  ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(video, qx, qy, qw, qh, pad, pad, targetW, targetH);
-
+  const ok = drawLiveQrCropToCanvas(
+    video,
+    cropStartX,
+    cropStartY,
+    cropW,
+    cropH,
+    workCanvas,
+    wideMode
+  );
+  if (!ok) return null;
   return decodeQrFromCroppedCanvas(workCanvas, true);
 }
 
@@ -1575,7 +1614,8 @@ export function processCameraFrame(
   const rawCtx = canvas.getContext('2d', { willReadFrequently: true })!;
   const anchorCheck = detectFourAnchors(rawCtx, canvas.width, canvas.height);
 
-  // 1. Baca QR pada resolusi asli sumber (termasuk High-Res Homography QR Crop langsung dari 4 anchor!)
+  // 1. Jika QR sudah terbaca di live preview / BarcodeDetector, lewati scan ulang (0ms!).
+  // Jika belum dan 4 anchor terkunci, lakukan High-Res Homography QR Warp langsung dari sumber asli (paling tajam & cepat).
   let highResAnchorQr: QrIdentityPayload | null = fallbackQrPayload || null;
   if (
     !highResAnchorQr &&
@@ -1592,10 +1632,12 @@ export function processCameraFrame(
       br: anchorCheck.corners.br,
     });
   }
-  const unwarpedQrCandidate: QrIdentityPayload | null =
-    highResAnchorQr || decodeLjkQrCode(canvas, false);
 
-  // 2. Jika 4 anchor sudut terdeteksi, luruskan perspektif ke 1050x742 agar posisi QR & bulatan 100% presisi
+  // Hanya jalankan scan unwarped jika 4 sudut belum terkunci dan QR belum terbaca
+  const unwarpedQrCandidate: QrIdentityPayload | null =
+    highResAnchorQr || (!anchorCheck.locked ? decodeLjkQrCode(canvas, false) : null);
+
+  // 2. Jika 4 anchor sudut terdeteksi, luruskan perspektif ke 1050x742 agar posisi bulatan 100% presisi
   if (
     anchorCheck.locked &&
     anchorCheck.corners.tl &&
@@ -1623,11 +1665,11 @@ export function processCameraFrame(
   const w = canvas.width;
   const h = canvas.height;
 
-  // 3. Prioritaskan QR hasil citra resolusi tinggi / warped
+  // 3. Fallback terakhir pada citra warped hanya jika langkah 1 belum menemukan QR
   const qrPayload =
     highResAnchorQr ||
-    (anchorCheck.locked ? decodeLjkQrCode(canvas, true) : null) ||
-    unwarpedQrCandidate;
+    unwarpedQrCandidate ||
+    (anchorCheck.locked ? decodeLjkQrCode(canvas, true) : null);
 
   let student: Student | undefined;
   let qrRead = false;

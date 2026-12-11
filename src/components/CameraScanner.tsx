@@ -18,6 +18,7 @@ import {
   processCameraFrame,
   probeLiveFrame,
   probeLiveQrFromVideo,
+  drawLiveQrCropToCanvas,
   decodeQrFromHighResSource,
   parseQrIdentityJson,
   resolveStudentFromQrPayload,
@@ -348,6 +349,14 @@ export default function CameraScanner({
       {
         video: {
           facingMode: { ideal: 'environment' },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+        audio: false,
+      },
+      {
+        video: {
+          facingMode: { ideal: 'environment' },
           width: { ideal: 1280 },
           height: { ideal: 720 },
         },
@@ -410,8 +419,16 @@ export default function CameraScanner({
       try {
         const caps = track.getCapabilities() as MediaTrackCapabilities & {
           torch?: boolean;
+          focusMode?: string[];
         };
         setTorchSupported(Boolean(caps && caps.torch));
+        if (caps?.focusMode?.includes('continuous')) {
+          track
+            .applyConstraints({
+              advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+            })
+            .catch(() => {});
+        }
       } catch {
         setTorchSupported(false);
       }
@@ -659,71 +676,69 @@ export default function CameraScanner({
         ? liveQrCacheRef.current.payload
         : null;
 
-    // Beri jeda 24ms agar indikator "Memproses LJK..." langsung tampil di HP sebelum pemrosesan OMR berat dimulai
-    window.setTimeout(() => {
+    // Beri jeda 16ms agar indikator "Memproses LJK..." langsung tampil di HP sebelum pemrosesan OMR dimulai
+    window.setTimeout(async () => {
       try {
         let freshLiveQr = cachedLiveQr;
-        if (!freshLiveQr) {
-          freshLiveQr = decodeQrFromHighResSource(
-            canvas,
-            0,
-            0,
-            canvas.width,
-            canvas.height,
-            qrProbeCanvasRef.current || undefined
-          );
+
+        // 1. Jika QR live belum tertangkap, jalankan Hardware BarcodeDetector (< 4ms) pada crop QR + full frame dulu
+        if (!freshLiveQr && nativeBarcodeDetectorRef.current) {
+          try {
+            const detector = nativeBarcodeDetectorRef.current;
+            if (qrProbeCanvasRef.current) {
+              drawLiveQrCropToCanvas(
+                canvas,
+                0,
+                0,
+                canvas.width,
+                canvas.height,
+                qrProbeCanvasRef.current,
+                false
+              );
+              const cropCodes = await detector.detect(qrProbeCanvasRef.current);
+              for (const c of cropCodes) {
+                const parsed = parseQrIdentityJson(c.rawValue);
+                if (parsed) {
+                  freshLiveQr = parsed;
+                  break;
+                }
+              }
+            }
+            if (!freshLiveQr) {
+              const fullCodes = await detector.detect(canvas);
+              for (const c of fullCodes) {
+                const parsed = parseQrIdentityJson(c.rawValue);
+                if (parsed) {
+                  freshLiveQr = parsed;
+                  break;
+                }
+              }
+            }
+          } catch {
+            // Lanjut ke pembacaan QR ter-warp di processCameraFrame
+          }
         }
 
+        if (freshLiveQr) {
+          liveQrCacheRef.current = {
+            payload: freshLiveQr,
+            student: resolveStudentFromQrPayload(freshLiveQr, students, preferredDefaultKelas),
+            timestamp: performance.now(),
+          };
+        }
+
+        // 2. Proses OMR + pembacaan QR perspektif ter-warp (otomatis melewati scan QR ulang jika freshLiveQr sudah ada!)
         const result = processCameraFrame(canvas, exam, students, sensitivity, exams, freshLiveQr);
         setEditingQuestionNo(null);
         setShowManualIdentityEdit(false);
         setAutoSavePaused(false);
         const applied = applyClassAndStudentOverride(result);
         setLastResult(applied);
-
-        // Fallback asinkron via Hardware BarcodeDetector jika QR belum terbaca oleh jsQR
-        if (!applied.qrRead && nativeBarcodeDetectorRef.current && rawFrameBackupRef.current) {
-          nativeBarcodeDetectorRef.current
-            .detect(rawFrameBackupRef.current)
-            .then((codes) => {
-              for (const c of codes) {
-                const parsed = parseQrIdentityJson(c.rawValue);
-                if (parsed) {
-                  const resolved = resolveStudentFromQrPayload(
-                    parsed,
-                    students,
-                    preferredDefaultKelas
-                  );
-                  if (resolved) {
-                    setOverrideKelas(resolved.kelas);
-                    setOverridePresensi(resolved.presensi.padStart(2, '0'));
-                    setOverrideNama(resolved.nama);
-                    if (parsed.mpl) setOverrideMapel(parsed.mpl);
-                    setLastResult((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            qrRead: true,
-                            studentId: resolved.id,
-                            presensi: resolved.presensi.padStart(2, '0'),
-                            nama: resolved.nama,
-                            kelas: resolved.kelas,
-                            mapel: parsed.mpl || prev.mapel,
-                          }
-                        : prev
-                    );
-                  }
-                  break;
-                }
-              }
-            })
-            .catch(() => {});
-        }
       } finally {
         capturingLockRef.current = false;
         setIsProcessingCapture(false);
       }
-    }, 24);
+    }, 16);
   }, [
     applyClassAndStudentOverride,
     cameraOn,
@@ -811,6 +826,7 @@ export default function CameraScanner({
     let cancelled = false;
     let timerId = 0;
     let lastQrCheck = 0;
+    let qrSweepCount = 0;
     let consecutiveReady = 0;
     let consecutiveQrWith3Corners = 0;
     let barcodeBusy = false;
@@ -858,35 +874,58 @@ export default function CameraScanner({
         const sx = (vw - cropW) / 2;
         const sy = (vh - cropH) / 2;
 
-        // 1. Pre-dekode QR Siswa ringan (< 8ms) tiap 550ms agar UI HP tetap mulus 60fps
-        if (now - lastQrCheck >= 550) {
+        // 1. Pre-dekode QR Identitas Siswa SUPER CEPAT tiap 260ms (Hardware Zoom-Crop + Software Fallback ringan)
+        if (now - lastQrCheck >= 260) {
           lastQrCheck = now;
+          qrSweepCount += 1;
+          const wideMode = qrSweepCount % 2 === 0;
+          const qrWork = qrProbeCanvasRef.current;
+          const hasRecentQr = Boolean(
+            liveQrCacheRef.current && now - liveQrCacheRef.current.timestamp < 900
+          );
+
           if (nativeBarcodeDetectorRef.current && !barcodeBusy) {
             barcodeBusy = true;
-            nativeBarcodeDetectorRef.current
-              .detect(video)
-              .then((codes) => {
-                for (const c of codes) {
+            const detector = nativeBarcodeDetectorRef.current;
+            const runHardwareDetect = async () => {
+              let found: QrIdentityPayload | null = null;
+              if (qrWork) {
+                drawLiveQrCropToCanvas(video, sx, sy, cropW, cropH, qrWork, wideMode);
+                const cropCodes = await detector.detect(qrWork);
+                for (const c of cropCodes) {
                   const parsed = parseQrIdentityJson(c.rawValue);
                   if (parsed) {
-                    updateLiveQrIdentity(parsed);
+                    found = parsed;
                     break;
                   }
                 }
-              })
+              }
+              if (!found && wideMode) {
+                const fullCodes = await detector.detect(video);
+                for (const c of fullCodes) {
+                  const parsed = parseQrIdentityJson(c.rawValue);
+                  if (parsed) {
+                    found = parsed;
+                    break;
+                  }
+                }
+              }
+              if (found && !cancelled) {
+                updateLiveQrIdentity(found);
+              } else if (!found && !hasRecentQr && !cancelled && qrWork && qrSweepCount % 2 === 1) {
+                const liveQr = probeLiveQrFromVideo(video, sx, sy, cropW, cropH, qrWork, wideMode);
+                if (liveQr && !cancelled) {
+                  updateLiveQrIdentity(liveQr);
+                }
+              }
+            };
+            runHardwareDetect()
               .catch(() => {})
               .finally(() => {
                 barcodeBusy = false;
               });
-          } else if (qrProbeCanvasRef.current) {
-            const liveQr = probeLiveQrFromVideo(
-              video,
-              sx,
-              sy,
-              cropW,
-              cropH,
-              qrProbeCanvasRef.current
-            );
+          } else if (qrWork) {
+            const liveQr = probeLiveQrFromVideo(video, sx, sy, cropW, cropH, qrWork, wideMode);
             if (liveQr) {
               updateLiveQrIdentity(liveQr);
             }
@@ -967,11 +1006,11 @@ export default function CameraScanner({
       }
 
       if (!cancelled) {
-        timerId = window.setTimeout(tick, 190);
+        timerId = window.setTimeout(tick, 160);
       }
     };
 
-    timerId = window.setTimeout(tick, 200);
+    timerId = window.setTimeout(tick, 160);
     return () => {
       cancelled = true;
       window.clearTimeout(timerId);
@@ -1008,12 +1047,26 @@ export default function CameraScanner({
     let nativePhotoQr: QrIdentityPayload | null = null;
     if (nativeBarcodeDetectorRef.current) {
       try {
-        const codes = await nativeBarcodeDetectorRef.current.detect(img);
-        for (const c of codes) {
-          const parsed = parseQrIdentityJson(c.rawValue);
-          if (parsed) {
-            nativePhotoQr = parsed;
-            break;
+        const detector = nativeBarcodeDetectorRef.current;
+        if (qrProbeCanvasRef.current) {
+          drawLiveQrCropToCanvas(img, 0, 0, img.width, img.height, qrProbeCanvasRef.current, false);
+          const cropCodes = await detector.detect(qrProbeCanvasRef.current);
+          for (const c of cropCodes) {
+            const parsed = parseQrIdentityJson(c.rawValue);
+            if (parsed) {
+              nativePhotoQr = parsed;
+              break;
+            }
+          }
+        }
+        if (!nativePhotoQr) {
+          const codes = await detector.detect(img);
+          for (const c of codes) {
+            const parsed = parseQrIdentityJson(c.rawValue);
+            if (parsed) {
+              nativePhotoQr = parsed;
+              break;
+            }
           }
         }
       } catch {

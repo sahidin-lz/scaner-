@@ -981,177 +981,194 @@ export default function ExamPage({
 
   return (
     <div className="space-y-4">
-      {/* HALAMAN AWAL: Ringkas, Fokus Hanya pada Scan & Daftar Paket Ujian */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
-        <div className="min-w-0">
-          <h1 className="text-base sm:text-lg font-bold text-slate-900">
-            Bank Soal &amp; Jadwal Ujian ({visibleExams.length} Paket)
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Diurutkan otomatis dari tanggal ujian paling awal · Tersimpan aman di Cloud Firebase
-          </p>
-        </div>
+      {/* HALAMAN AWAL: 2 Baris Terstruktur (Judul + Aksi Utama di Atas, Filter + Cetak/Administrasi di Bawah) */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+        {/* Baris 1: Judul Halaman & Aksi Utama */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900">
+                Bank Soal &amp; Jadwal Ujian
+              </h1>
+              <span className="text-xs font-mono tabular-nums text-slate-500">
+                · {visibleExams.length} Paket
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Diurutkan otomatis dari tanggal ujian paling awal · Tersimpan aman di Cloud Firebase
+            </p>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Filter Tanggal Ujian (Urut Paling Awal) */}
-          {allDateGroups.length > 1 && (
-            <select
-              value={filterTanggalCard}
-              onChange={(e) => setFilterTanggalCard(e.target.value)}
-              className="border border-indigo-300 bg-indigo-50/60 rounded-xl px-3 py-2 text-xs font-bold text-indigo-950"
-            >
-              <option value="SEMUA">Semua Tanggal ({allDateGroups.length} Hari)</option>
-              {allDateGroups.map((grp) => (
-                <option key={grp.dateKey} value={grp.dateKey}>
-                  {grp.dayIndex ? `Hari ${grp.dayIndex} · ` : ''}
-                  {grp.shortLabel} ({grp.exams.length} Paket)
-                </option>
-              ))}
-            </select>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {selectedExam && (
+              <button
+                type="button"
+                onClick={() => {
+                  const { targetKelasLabel } = resolveStudentsForExamPrint(selectedExam);
+                  onStartFullscreenScan(selectedExam, targetKelasLabel);
+                }}
+                className="h-9 px-4 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1"
+              >
+                <ScanLine className="w-4 h-4 shrink-0" />
+                <span>Scan LJK Sekarang</span>
+              </button>
+            )}
 
-          {/* Langkah 1: Pilih Angkatan Dulu */}
-          <select
-            value={filterAngkatanCard}
-            onChange={(e) => {
-              const val = e.target.value as 'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12';
-              setFilterAngkatanCard(val);
-              setFilterKelasCard('SEMUA');
-            }}
-            className="border border-slate-300 bg-white rounded-xl px-3 py-2 text-xs font-semibold text-slate-800"
-          >
-            <option value="SEMUA">Semua Angkatan ({exams.length} Paket)</option>
-            {ANGKATAN_OPTIONS.map((ang) => {
-              const count = exams.filter((e) => detectAngkatanFromKelas(e.kelas) === ang).length;
-              return (
-                <option key={ang} value={ang}>
-                  Angkatan {ang} ({count} Paket)
-                </option>
-              );
-            })}
-          </select>
-
-          {/* Langkah 2: Baru Muncul Pilihan Rombel/Kelas pada Angkatan Tersebut */}
-          {filterAngkatanCard !== 'SEMUA' && cardClassesForSelectedAngkatan.length > 0 && (
-            <select
-              value={filterKelasCard}
-              onChange={(e) => setFilterKelasCard(e.target.value)}
-              className="border border-blue-400 bg-blue-50/60 rounded-xl px-3 py-2 text-xs font-bold text-blue-950"
-            >
-              <option value="SEMUA">
-                Semua Rombel {filterAngkatanCard} ({cardClassesForSelectedAngkatan.length} Kelas)
-              </option>
-              {cardClassesForSelectedAngkatan.map((kls) => (
-                <option key={kls} value={kls}>
-                  {kls}
-                </option>
-              ))}
-            </select>
-          )}
-
-          {selectedExam && (
             <button
               type="button"
               onClick={() => {
-                const { targetKelasLabel } = resolveStudentsForExamPrint(selectedExam);
-                onStartFullscreenScan(selectedExam, targetKelasLabel);
+                setSelectedFormAngkatan('');
+                const defaultDate = examDateInput || '2026-12-11';
+                setExamDateInput(defaultDate);
+                onChangeNamaUjian(formatExamNameWithIsoDate(namaUjian, defaultDate));
+                setShowKeyFormModal(true);
               }}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
             >
-              <ScanLine className="w-4 h-4 shrink-0" />
-              <span>Scan LJK Sekarang</span>
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>Paket Ujian Baru</span>
             </button>
-          )}
+          </div>
+        </div>
 
-          <button
-            type="button"
-            onClick={openMapIdentityModalWithDefaults}
-            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-            title="Download PDF Identitas Semua Paket Ujian yang dicentang untuk Map Soal"
-          >
-            <Printer className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              Download Identitas Map Soal (PDF)
-              {checkedMapExamIds.length > 0 ? ` · ${checkedMapExamIds.length} Paket` : ''}
-            </span>
-          </button>
+        {/* Baris 2: Filter Jadwal/Kelas (Kiri) & Menu Cetak/Administrasi (Kanan) */}
+        <div className="pt-3.5 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          {/* Kelompok Filter */}
+          <div className="flex flex-wrap items-center gap-2">
+            {allDateGroups.length > 1 && (
+              <select
+                value={filterTanggalCard}
+                onChange={(e) => setFilterTanggalCard(e.target.value)}
+                aria-label="Filter Tanggal Ujian"
+                className="h-9 border border-slate-200 bg-slate-50 hover:bg-white rounded-lg px-3 text-xs font-semibold text-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                <option value="SEMUA">Semua Tanggal ({allDateGroups.length} Hari)</option>
+                {allDateGroups.map((grp) => (
+                  <option key={grp.dateKey} value={grp.dateKey}>
+                    {grp.dayIndex ? `Hari ${grp.dayIndex} · ` : ''}
+                    {grp.shortLabel} ({grp.exams.length} Paket)
+                  </option>
+                ))}
+              </select>
+            )}
 
-          {exams.length > 0 && (
+            <select
+              value={filterAngkatanCard}
+              onChange={(e) => {
+                const val = e.target.value as 'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12';
+                setFilterAngkatanCard(val);
+                setFilterKelasCard('SEMUA');
+              }}
+              aria-label="Filter Angkatan"
+              className="h-9 border border-slate-200 bg-slate-50 hover:bg-white rounded-lg px-3 text-xs font-semibold text-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <option value="SEMUA">Semua Angkatan ({exams.length} Paket)</option>
+              {ANGKATAN_OPTIONS.map((ang) => {
+                const count = exams.filter((e) => detectAngkatanFromKelas(e.kelas) === ang).length;
+                return (
+                  <option key={ang} value={ang}>
+                    Angkatan {ang} ({count} Paket)
+                  </option>
+                );
+              })}
+            </select>
+
+            {filterAngkatanCard !== 'SEMUA' && cardClassesForSelectedAngkatan.length > 0 && (
+              <select
+                value={filterKelasCard}
+                onChange={(e) => setFilterKelasCard(e.target.value)}
+                aria-label="Filter Rombel Kelas"
+                className="h-9 border border-blue-300 bg-blue-50/50 rounded-lg px-3 text-xs font-semibold text-blue-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                <option value="SEMUA">
+                  Semua Rombel {filterAngkatanCard} ({cardClassesForSelectedAngkatan.length} Kelas)
+                </option>
+                {cardClassesForSelectedAngkatan.map((kls) => (
+                  <option key={kls} value={kls}>
+                    {kls}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          {/* Kelompok Menu Cetak PDF & Cadangan Data */}
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => openBatchLjkModalWithDefaults(true)}
-              className="px-3.5 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-              title="Download semua LJK bank soal dalam PDF (bisa pilih dengan klik atau semua bank soal)"
+              onClick={openMapIdentityModalWithDefaults}
+              className="h-9 px-3 bg-white hover:bg-emerald-50 text-slate-800 hover:text-emerald-800 border border-slate-200 hover:border-emerald-300 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
+              title="Download PDF Identitas Semua Paket Ujian yang dicentang untuk Map Soal"
             >
-              <FileDown className="w-3.5 h-3.5 shrink-0" />
+              <Printer className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
               <span>
-                Download Semua LJK (PDF)
-                {checkedMapExamIds.length > 0 ? ` · ${checkedMapExamIds.length} Paket` : ''}
+                Identitas Map Soal (PDF)
+                {checkedMapExamIds.length > 0 ? ` · ${checkedMapExamIds.length}` : ''}
               </span>
             </button>
-          )}
 
-          {onGenerateAsasPreset62 && missingAsasCount > 0 && (
-            <button
-              type="button"
-              disabled={loading}
-              onClick={onGenerateAsasPreset62}
-              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-              title="Tambahkan paket bank soal ASAS Ganjil 2026/2027 yang belum ada tanpa menimpa soal yang sudah dibuat"
-            >
-              <CheckSquare className="w-3.5 h-3.5 shrink-0" />
-              <span>
-                {loading
-                  ? 'Menyimpan Paket...'
-                  : missingAsasCount === 62
-                  ? 'Buat 62 Paket ASAS'
-                  : `Lengkapi ${missingAsasCount} Paket ASAS`}
-              </span>
-            </button>
-          )}
+            {exams.length > 0 && (
+              <button
+                type="button"
+                onClick={() => openBatchLjkModalWithDefaults(true)}
+                className="h-9 px-3 bg-white hover:bg-indigo-50 text-slate-800 hover:text-indigo-800 border border-slate-200 hover:border-indigo-300 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                title="Download semua LJK bank soal dalam PDF (bisa pilih dengan klik atau semua bank soal)"
+              >
+                <FileDown className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span>
+                  Download Semua LJK (PDF)
+                  {checkedMapExamIds.length > 0 ? ` · ${checkedMapExamIds.length}` : ''}
+                </span>
+              </button>
+            )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedFormAngkatan('');
-              const defaultDate = examDateInput || '2026-12-11';
-              setExamDateInput(defaultDate);
-              onChangeNamaUjian(formatExamNameWithIsoDate(namaUjian, defaultDate));
-              setShowKeyFormModal(true);
-            }}
-            className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5 shrink-0" />
-            <span>Paket Ujian Baru</span>
-          </button>
+            {onGenerateAsasPreset62 && missingAsasCount > 0 && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={onGenerateAsasPreset62}
+                className="h-9 px-3 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 disabled:opacity-50 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                title="Tambahkan paket bank soal ASAS Ganjil 2026/2027 yang belum ada tanpa menimpa soal yang sudah dibuat"
+              >
+                <CheckSquare className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {loading
+                    ? 'Menyimpan Paket...'
+                    : missingAsasCount === 62
+                    ? 'Buat 62 Paket ASAS'
+                    : `Lengkapi ${missingAsasCount} Paket ASAS`}
+                </span>
+              </button>
+            )}
 
-          {onExportExamsBackup && exams.length > 0 && (
-            <button
-              type="button"
-              onClick={onExportExamsBackup}
-              className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-              title="Simpan cadangan semua paket ujian ke file (.json)"
-            >
-              <Download className="w-3.5 h-3.5 shrink-0" />
-              <span>Backup</span>
-            </button>
-          )}
+            {onExportExamsBackup && exams.length > 0 && (
+              <button
+                type="button"
+                onClick={onExportExamsBackup}
+                className="h-9 px-3 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                title="Simpan cadangan semua paket ujian ke file (.json)"
+              >
+                <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <span>Backup</span>
+              </button>
+            )}
 
-          {onImportExamsBackup && (
-            <label
-              className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-              title="Pulihkan paket ujian dari file Backup (.json)"
-            >
-              <Upload className="w-3.5 h-3.5 shrink-0" />
-              <span>Pulihkan</span>
-              <input
-                type="file"
-                accept=".json,application/json"
-                onChange={onImportExamsBackup}
-                className="hidden"
-              />
-            </label>
-          )}
+            {onImportExamsBackup && (
+              <label
+                className="h-9 px-3 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                title="Pulihkan paket ujian dari file Backup (.json)"
+              >
+                <Upload className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <span>Pulihkan</span>
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={onImportExamsBackup}
+                  className="hidden"
+                />
+              </label>
+            )}
+          </div>
         </div>
       </div>
 

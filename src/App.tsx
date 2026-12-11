@@ -39,7 +39,11 @@ import {
   QuestionKey,
 } from './lib/ljkGenerator';
 import { DEFAULT_LJK_CAPACITY } from './lib/ljkLayout';
-import { buildAsasGanjil62Exams } from './lib/asasGanjilPresets';
+import {
+  buildAsasGanjil62Exams,
+  buildExamDocId,
+  sortExamsChronologically,
+} from './lib/asasGanjilPresets';
 import {
   ScanResult,
   recalculateResultWithManualAnswers,
@@ -241,12 +245,14 @@ function loadCachedExams(): Exam[] {
     const raw = localStorage.getItem('evalscan_local_exams');
     if (raw) {
       const parsed = JSON.parse(raw) as Exam[];
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) return sortExamsChronologically(parsed);
     }
     const vaultRaw = localStorage.getItem('evalscan_exams_safety_vault');
     if (vaultRaw) {
       const vaultParsed = JSON.parse(vaultRaw) as Exam[];
-      if (Array.isArray(vaultParsed) && vaultParsed.length > 0) return vaultParsed;
+      if (Array.isArray(vaultParsed) && vaultParsed.length > 0) {
+        return sortExamsChronologically(vaultParsed);
+      }
     }
   } catch {
     // Abaikan error storage
@@ -254,14 +260,46 @@ function loadCachedExams(): Exam[] {
   return [];
 }
 
-function saveCachedExams(list: Exam[]) {
+function saveCachedExams(list: Exam[], allowEmptyVault = false) {
   try {
-    localStorage.setItem('evalscan_local_exams', JSON.stringify(list));
-    if (list.length > 0) {
-      localStorage.setItem('evalscan_exams_safety_vault', JSON.stringify(list));
+    const sorted = sortExamsChronologically(list);
+    localStorage.setItem('evalscan_local_exams', JSON.stringify(sorted));
+    if (sorted.length > 0 || allowEmptyVault) {
+      localStorage.setItem('evalscan_exams_safety_vault', JSON.stringify(sorted));
     }
   } catch {
     // Abaikan jika kuota localStorage penuh
+  }
+}
+
+function loadPendingCloudExams(): Map<string, Exam> {
+  const map = new Map<string, Exam>();
+  try {
+    const raw = localStorage.getItem('evalscan_pending_cloud_exams');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Exam[];
+      if (Array.isArray(parsed)) {
+        for (const ex of parsed) {
+          if (ex && ex.id && ex.mapel && ex.kelas && ex.kunciJawaban) {
+            map.set(ex.id, ex);
+          }
+        }
+      }
+    }
+  } catch {
+    // Abaikan error storage
+  }
+  return map;
+}
+
+function savePendingCloudExams(map: Map<string, Exam>) {
+  try {
+    localStorage.setItem(
+      'evalscan_pending_cloud_exams',
+      JSON.stringify(Array.from(map.values()))
+    );
+  } catch {
+    // Abaikan error storage
   }
 }
 
@@ -454,7 +492,7 @@ export default function App() {
   const [filterKelasSiswa, setFilterKelasSiswa] = useState('SEMUA');
 
   // Guru Form Ujian & Kunci + Cetak LJK per Kelas
-  const [namaUjian, setNamaUjian] = useState('PAS Semester Ganjil');
+  const [namaUjian, setNamaUjian] = useState('ASAS Ganjil 2026/2027');
   const [jenjangGuruFilter, setJenjangGuruFilter] = useState<string>('Kelas 10');
   const [mapelGuru, setMapelGuru] = useState('Matematika');
   const [isCustomGuruMapel, setIsCustomGuruMapel] = useState(false);
@@ -638,8 +676,10 @@ export default function App() {
         const map = new Map<string, Exam>(prev.map((item) => [item.id, item]));
         for (const item of normalizedList) {
           map.set(item.id, item);
+          pendingCloudExamsRef.current.delete(item.id);
         }
-        const next = Array.from(map.values());
+        savePendingCloudExams(pendingCloudExamsRef.current);
+        const next = sortExamsChronologically(Array.from(map.values()));
         saveCachedExams(next);
         return next;
       });
@@ -710,13 +750,28 @@ export default function App() {
     setLoading(true);
     try {
       const presetExams = buildAsasGanjil62Exams();
-      const existingMap = new Map<string, Exam>(exams.map((e) => [e.id, e]));
-      const toCreate = presetExams.filter((ex) => !existingMap.has(ex.id));
+      const existingById = new Set(exams.map((e) => e.id));
+      const existingByPair = new Set(
+        exams.map(
+          (e) =>
+            `${(e.kelas || '').trim().toLowerCase()}::${(e.mapel || '').trim().toLowerCase()}`
+        )
+      );
+      const toCreate = presetExams.filter((ex) => {
+        const pairKey = `${ex.kelas.trim().toLowerCase()}::${ex.mapel.trim().toLowerCase()}`;
+        return !existingById.has(ex.id) && !existingByPair.has(pairKey);
+      });
 
       if (toCreate.length === 0) {
         showNotification('Seluruh 62 paket bank soal ASAS Ganjil 2026/2027 sudah lengkap tersedia!');
         return;
       }
+
+      for (const ex of toCreate) {
+        pendingCloudExamsRef.current.set(ex.id, ex);
+        explicitlyDeletedExamIdsRef.current.delete(ex.id);
+      }
+      savePendingCloudExams(pendingCloudExamsRef.current);
 
       const batch = writeBatch(db);
       for (const ex of toCreate) {
@@ -725,18 +780,26 @@ export default function App() {
       }
       await batch.commit();
 
-      const merged = [...exams, ...toCreate];
+      for (const ex of toCreate) {
+        pendingCloudExamsRef.current.delete(ex.id);
+      }
+      savePendingCloudExams(pendingCloudExamsRef.current);
+
+      const merged = sortExamsChronologically([...exams, ...toCreate]);
       setExams(merged);
       saveCachedExams(merged);
-      if (!selectedExamId && merged[0]) {
+      if ((!selectedExamId || !merged.some((e) => e.id === selectedExamId)) && merged[0]) {
         setSelectedExamId(merged[0].id);
       }
       showNotification(
-        `Berhasil membuat ${toCreate.length} paket bank soal ASAS Ganjil 2026/2027 (Kelas Lengkap) ke Cloud Firebase! Total kini ${merged.length} paket.`
+        `Berhasil menambahkan ${toCreate.length} paket bank soal ASAS Ganjil 2026/2027 ke Cloud Firebase tanpa menimpa soal yang sudah ada! Total kini ${merged.length} paket.`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'exams');
-      showNotification('Gagal membuat 62 paket ASAS ke Cloud Firebase. Coba lagi.', 'warning');
+      showNotification(
+        'Sebagian paket tersimpan di perangkat dan akan otomatis disinkronkan saat koneksi ke Cloud stabil.',
+        'warning'
+      );
     } finally {
       setLoading(false);
     }
@@ -750,12 +813,14 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Ref pencegah auto-recovery berulang dalam satu sesi
+  // Ref pencegah auto-recovery berulang & pelindung paket soal agar tidak pernah hilang
   const didAutoSyncRostersRef = useRef(false);
   const didHydrateLegacyStudentsRef = useRef(false);
   const didAutoSyncExamsRef = useRef(false);
   const isRecoveringExamsRef = useRef(false);
   const didAutoSyncResultsRef = useRef(false);
+  const pendingCloudExamsRef = useRef<Map<string, Exam>>(loadPendingCloudExams());
+  const explicitlyDeletedExamIdsRef = useRef<Set<string>>(new Set());
 
   // Real-time Firestore listeners dengan Bundel Kelas (/class_rosters, /subjects, /exams, /class_results)
   // AMAN: Tidak pernah menghapus data otomatis saat dibuka di browser/Gmail baru!
@@ -926,19 +991,81 @@ export default function App() {
       examsQuery,
       { includeMetadataChanges: true },
       (snap) => {
-        const serverExams: Exam[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<Exam, 'id'>),
-        }));
+        const serverExams: Exam[] = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<Exam, 'id'>),
+          }))
+          .filter((ex) => !explicitlyDeletedExamIdsRef.current.has(ex.id));
 
-        // Jika snapshot server pertama kosong (atau kehilangan mayoritas paket akibat bug pembersih lama)
+        const serverIdSet = new Set(serverExams.map((e) => e.id));
+
+        // Bersihkan antrean pending jika server sudah mengonfirmasi dokumennya
+        if (!snap.metadata.fromCache && pendingCloudExamsRef.current.size > 0) {
+          let pendingChanged = false;
+          for (const pendingId of Array.from(pendingCloudExamsRef.current.keys())) {
+            if (serverIdSet.has(pendingId)) {
+              pendingCloudExamsRef.current.delete(pendingId);
+              pendingChanged = true;
+            }
+          }
+          if (pendingChanged) {
+            savePendingCloudExams(pendingCloudExamsRef.current);
+          }
+        }
+
+        // Jika masih ada paket soal yang dibuat lokal/offline dan belum masuk ke server,
+        // tetap pertahankan di layar dan unggah ulang otomatis ke Cloud Firebase!
+        const pendingMissingInServer = Array.from(pendingCloudExamsRef.current.values()).filter(
+          (ex) => !serverIdSet.has(ex.id) && !explicitlyDeletedExamIdsRef.current.has(ex.id)
+        );
+
+        if (!snap.metadata.fromCache && pendingMissingInServer.length > 0 && !isRecoveringExamsRef.current) {
+          isRecoveringExamsRef.current = true;
+          const mergedWithPending = sortExamsChronologically([
+            ...serverExams,
+            ...pendingMissingInServer,
+          ]);
+          setExams(mergedWithPending);
+          saveCachedExams(mergedWithPending);
+          (async () => {
+            try {
+              const CHUNK = 200;
+              for (let i = 0; i < pendingMissingInServer.length; i += CHUNK) {
+                const chunk = pendingMissingInServer.slice(i, i + CHUNK);
+                const batch = writeBatch(db);
+                for (const ex of chunk) {
+                  const { id: cleanId, payload } = sanitizeExamForCloud(ex, activeOwnerId);
+                  batch.set(doc(db, 'exams', cleanId), payload);
+                }
+                await batch.commit();
+                for (const ex of chunk) {
+                  pendingCloudExamsRef.current.delete(ex.id);
+                }
+                savePendingCloudExams(pendingCloudExamsRef.current);
+              }
+            } catch (err) {
+              handleFirestoreError(err, OperationType.WRITE, 'exams');
+            } finally {
+              isRecoveringExamsRef.current = false;
+            }
+          })();
+          return;
+        }
+
+        // Jika snapshot server pertama kosong (atau kehilangan mayoritas paket)
         // namun browser ini masih menyimpan cache paket ujian lokal, pulihkan otomatis paket yang hilang ke Cloud Firebase!
         if (!snap.metadata.fromCache && !didAutoSyncExamsRef.current) {
           didAutoSyncExamsRef.current = true;
           const cachedLocal = loadCachedExams().filter(
-            (ex) => ex && ex.id && ex.mapel && ex.kelas && ex.kunciJawaban
+            (ex) =>
+              ex &&
+              ex.id &&
+              ex.mapel &&
+              ex.kelas &&
+              ex.kunciJawaban &&
+              !explicitlyDeletedExamIdsRef.current.has(ex.id)
           );
-          const serverIdSet = new Set(serverExams.map((e) => e.id));
           const missingInCloud = cachedLocal.filter((ex) => !serverIdSet.has(ex.id));
           const shouldRecoverMissing =
             missingInCloud.length > 0 &&
@@ -946,7 +1073,7 @@ export default function App() {
 
           if (shouldRecoverMissing) {
             isRecoveringExamsRef.current = true;
-            const mergedExams = [...serverExams, ...missingInCloud];
+            const mergedExams = sortExamsChronologically([...serverExams, ...missingInCloud]);
             setExams(mergedExams);
             saveCachedExams(mergedExams);
             setSelectedExamId((curr) =>
@@ -988,10 +1115,14 @@ export default function App() {
           return;
         }
 
-        setExams(serverExams);
-        saveCachedExams(serverExams);
+        const finalMerged = sortExamsChronologically([
+          ...serverExams,
+          ...pendingMissingInServer,
+        ]);
+        setExams(finalMerged);
+        saveCachedExams(finalMerged);
         setSelectedExamId((curr) =>
-          serverExams.some((e) => e.id === curr) ? curr : serverExams[0]?.id || ''
+          finalMerged.some((e) => e.id === curr) ? curr : finalMerged[0]?.id || ''
         );
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'exams')
@@ -1696,12 +1827,8 @@ export default function App() {
       const examBatch = writeBatch(db);
 
       for (const targetKelas of targetClasses) {
-        const mapelSlug =
-          cleanMapel.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').toLowerCase() || 'mapel';
-        const kelasSlug =
-          targetKelas.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').toLowerCase() || 'kelas';
-        const examDocId = `ex_${mapelSlug}_${kelasSlug}`.slice(0, 120);
-        const newExamObj: Exam = {
+        const examDocId = buildExamDocId(cleanMapel, targetKelas);
+        const rawExamObj: Exam = {
           id: examDocId,
           namaUjian: cleanNamaUjian,
           mapel: cleanMapel,
@@ -1710,11 +1837,23 @@ export default function App() {
           kapasitasLjk: DEFAULT_LJK_CAPACITY,
           kunciJawaban: kunciMap,
         };
+        const { id: cleanId, payload } = sanitizeExamForCloud(rawExamObj, activeOwnerId);
+        const newExamObj: Exam = {
+          id: cleanId,
+          namaUjian: payload.namaUjian,
+          mapel: payload.mapel,
+          kelas: payload.kelas,
+          jumlahSoal: payload.jumlahSoal,
+          kapasitasLjk: payload.kapasitasLjk,
+          kunciJawaban: payload.kunciJawaban,
+        };
         createdExams.push(newExamObj);
-        createdIds.add(examDocId);
+        createdIds.add(cleanId);
+        pendingCloudExamsRef.current.set(cleanId, newExamObj);
+        explicitlyDeletedExamIdsRef.current.delete(cleanId);
 
         for (const [bId, bundle] of resultBundlesRef.current.entries()) {
-          if (bundle.examId === examDocId && bundle.hasilMap) {
+          if (bundle.examId === cleanId && bundle.hasilMap) {
             const nextHasilMap: Record<string, StoredStudentResult> = {};
             for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
               const recalc = recalculateResultWithManualAnswers(
@@ -1732,21 +1871,15 @@ export default function App() {
           }
         }
 
-        examBatch.set(doc(db, 'exams', examDocId), {
-          schoolId: SCHOOL_ID,
-          ownerId: activeOwnerId,
-          namaUjian: cleanNamaUjian,
-          mapel: cleanMapel,
-          kelas: targetKelas,
-          jumlahSoal: total,
-          kapasitasLjk: DEFAULT_LJK_CAPACITY,
-          kunciJawaban: kunciMap,
-          createdAt: serverTimestamp(),
-        });
+        examBatch.set(doc(db, 'exams', cleanId), payload);
       }
 
+      savePendingCloudExams(pendingCloudExamsRef.current);
       setExams((prev) => {
-        const next = [...createdExams, ...prev.filter((item) => !createdIds.has(item.id))];
+        const next = sortExamsChronologically([
+          ...createdExams,
+          ...prev.filter((item) => !createdIds.has(item.id)),
+        ]);
         saveCachedExams(next);
         return next;
       });
@@ -1778,9 +1911,15 @@ export default function App() {
         flushPendingResultBundles();
       }
 
-      examBatch.commit().catch((error) => {
+      try {
+        await examBatch.commit();
+        for (const ex of createdExams) {
+          pendingCloudExamsRef.current.delete(ex.id);
+        }
+        savePendingCloudExams(pendingCloudExamsRef.current);
+      } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, 'exams');
-      });
+      }
 
       const totalMaxWeight = Number(
         allKeyItems.reduce((sum, k) => sum + (k.weight || 0), 0).toFixed(1)
@@ -1803,16 +1942,23 @@ export default function App() {
   }
 
   async function handleUpdateExamKeys(updatedExam: Exam) {
-    const cleanId = updatedExam.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
     const clampedSoal = Math.min(40, Math.max(1, Number(updatedExam.jumlahSoal) || 1));
-    const sanitizedExam: Exam = {
-      ...updatedExam,
+    const { id: cleanId, payload } = sanitizeExamForCloud(
+      {
+        ...updatedExam,
+        jumlahSoal: clampedSoal,
+        kapasitasLjk: updatedExam.kapasitasLjk || DEFAULT_LJK_CAPACITY,
+      },
+      activeOwnerId
+    );
+    const cloudSafeExam: Exam = {
       id: cleanId,
-      namaUjian: (updatedExam.namaUjian || 'Penilaian Sekolah').trim().slice(0, 120),
-      mapel: (updatedExam.mapel || 'Mata Pelajaran').trim().slice(0, 100),
-      kelas: (updatedExam.kelas || 'Kelas 10').trim().slice(0, 50),
-      jumlahSoal: clampedSoal,
-      kapasitasLjk: updatedExam.kapasitasLjk || DEFAULT_LJK_CAPACITY,
+      namaUjian: payload.namaUjian,
+      mapel: payload.mapel,
+      kelas: payload.kelas,
+      jumlahSoal: payload.jumlahSoal,
+      kapasitasLjk: payload.kapasitasLjk,
+      kunciJawaban: payload.kunciJawaban,
     };
 
     let touchedBundles = false;
@@ -1823,7 +1969,7 @@ export default function App() {
           const recalc = recalculateResultWithManualAnswers(
             { ...res, previewImage: '' },
             res.detailJawaban || {},
-            sanitizedExam
+            cloudSafeExam
           );
           const { previewImage: _omit, ...stored } = recalc;
           void _omit;
@@ -1835,11 +1981,17 @@ export default function App() {
       }
     }
 
+    pendingCloudExamsRef.current.set(cleanId, cloudSafeExam);
+    explicitlyDeletedExamIdsRef.current.delete(cleanId);
+    savePendingCloudExams(pendingCloudExamsRef.current);
+
     setExams((prev) => {
       const exists = prev.some((item) => item.id === cleanId);
-      const next = exists
-        ? prev.map((item) => (item.id === cleanId ? sanitizedExam : item))
-        : [sanitizedExam, ...prev];
+      const next = sortExamsChronologically(
+        exists
+          ? prev.map((item) => (item.id === cleanId ? cloudSafeExam : item))
+          : [cloudSafeExam, ...prev]
+      );
       saveCachedExams(next);
       return next;
     });
@@ -1850,24 +2002,20 @@ export default function App() {
     }
 
     try {
-      await setDoc(doc(db, 'exams', cleanId), {
-        schoolId: SCHOOL_ID,
-        ownerId: activeOwnerId,
-        namaUjian: sanitizedExam.namaUjian,
-        mapel: sanitizedExam.mapel,
-        kelas: sanitizedExam.kelas,
-        jumlahSoal: sanitizedExam.jumlahSoal,
-        kapasitasLjk: sanitizedExam.kapasitasLjk,
-        kunciJawaban: sanitizedExam.kunciJawaban,
-        createdAt: serverTimestamp(),
-      });
+      await setDoc(doc(db, 'exams', cleanId), payload);
+      pendingCloudExamsRef.current.delete(cleanId);
+      savePendingCloudExams(pendingCloudExamsRef.current);
       showNotification(
-        `Perubahan kunci jawaban ${sanitizedExam.mapel} (${sanitizedExam.kelas}) berhasil disimpan${
+        `Perubahan kunci jawaban ${cloudSafeExam.mapel} (${cloudSafeExam.kelas}) berhasil disimpan permanen ke Cloud Firebase${
           touchedBundles ? ' & nilai siswa otomatis dihitung ulang!' : '!'
         }`
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `exams/${cleanId}`);
+      showNotification(
+        `Perubahan kunci ${cloudSafeExam.mapel} tersimpan aman di perangkat dan akan tersinkron ke Cloud saat koneksi stabil.`,
+        'warning'
+      );
     }
   }
 
@@ -2049,9 +2197,8 @@ export default function App() {
     const examBatch = writeBatch(db);
 
     for (const targetKelas of targetClasses) {
-      const examDocId = `ex_${cleanMapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`.slice(0, 120);
-
-      const newExamObj: Exam = {
+      const examDocId = buildExamDocId(cleanMapel, targetKelas);
+      const rawExamObj: Exam = {
         id: examDocId,
         namaUjian: cleanNamaUjian,
         mapel: cleanMapel,
@@ -2060,12 +2207,24 @@ export default function App() {
         kapasitasLjk: DEFAULT_LJK_CAPACITY,
         kunciJawaban: kunciMap,
       };
+      const { id: cleanId, payload } = sanitizeExamForCloud(rawExamObj, activeOwnerId);
+      const newExamObj: Exam = {
+        id: cleanId,
+        namaUjian: payload.namaUjian,
+        mapel: payload.mapel,
+        kelas: payload.kelas,
+        jumlahSoal: payload.jumlahSoal,
+        kapasitasLjk: payload.kapasitasLjk,
+        kunciJawaban: payload.kunciJawaban,
+      };
       createdExams.push(newExamObj);
-      createdIds.add(examDocId);
+      createdIds.add(cleanId);
+      pendingCloudExamsRef.current.set(cleanId, newExamObj);
+      explicitlyDeletedExamIdsRef.current.delete(cleanId);
 
       // Hitung ulang otomatis hasil scan yang sudah ada untuk ujian ini dengan bobot baru
       for (const [bId, bundle] of resultBundlesRef.current.entries()) {
-        if (bundle.examId === examDocId && bundle.hasilMap) {
+        if (bundle.examId === cleanId && bundle.hasilMap) {
           const nextHasilMap: Record<string, StoredStudentResult> = {};
           for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
             const recalc = recalculateResultWithManualAnswers(
@@ -2083,21 +2242,15 @@ export default function App() {
         }
       }
 
-      examBatch.set(doc(db, 'exams', examDocId), {
-        schoolId: SCHOOL_ID,
-        ownerId: activeOwnerId,
-        namaUjian: cleanNamaUjian,
-        mapel: cleanMapel,
-        kelas: targetKelas,
-        jumlahSoal: clampedSoal,
-        kapasitasLjk: DEFAULT_LJK_CAPACITY,
-        kunciJawaban: kunciMap,
-        createdAt: serverTimestamp(),
-      });
+      examBatch.set(doc(db, 'exams', cleanId), payload);
     }
 
+    savePendingCloudExams(pendingCloudExamsRef.current);
     setExams((prev) => {
-      const next = [...createdExams, ...prev.filter((item) => !createdIds.has(item.id))];
+      const next = sortExamsChronologically([
+        ...createdExams,
+        ...prev.filter((item) => !createdIds.has(item.id)),
+      ]);
       saveCachedExams(next);
       return next;
     });
@@ -2112,9 +2265,20 @@ export default function App() {
       flushPendingResultBundles();
     }
 
-    examBatch.commit().catch((error) => {
+    try {
+      await examBatch.commit();
+      for (const ex of createdExams) {
+        pendingCloudExamsRef.current.delete(ex.id);
+      }
+      savePendingCloudExams(pendingCloudExamsRef.current);
+    } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'exams');
-    });
+      showNotification(
+        `Paket ${cleanMapel} tersimpan aman di perangkat dan akan tersinkron ke Cloud saat koneksi internet stabil.`,
+        'warning'
+      );
+      return;
+    }
 
     const finalPgkCount = isPgkFlags.filter(Boolean).length;
     const finalMcCount = clampedSoal - finalPgkCount;
@@ -2123,8 +2287,8 @@ export default function App() {
     const totalPct = Number((pctMc + pctPgk).toFixed(1));
     showNotification(
       targetClasses.length > 1
-        ? `Paket ujian ${cleanMapel} berhasil dibuat sekaligus untuk ${targetClasses.length} kelas (${targetClasses.join(', ')}) · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%!`
-        : `Kunci ${cleanMapel} (${targetClasses[0]} · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%) tersimpan!`
+        ? `Paket ujian ${cleanMapel} tersimpan permanen ke Cloud untuk ${targetClasses.length} kelas (${targetClasses.join(', ')}) · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%!`
+        : `Kunci ${cleanMapel} (${targetClasses[0]} · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%) tersimpan permanen ke Cloud!`
     );
   }
 
@@ -2139,38 +2303,48 @@ export default function App() {
     const batch = writeBatch(db);
 
     for (const targetKelas of cleanTargets) {
-      const examDocId = `ex_${sourceExam.mapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`.slice(0, 120);
-      const cloned: Exam = {
+      const examDocId = buildExamDocId(sourceExam.mapel, targetKelas);
+      const rawCloned: Exam = {
         ...sourceExam,
         id: examDocId,
         kelas: targetKelas,
       };
+      const { id: cleanId, payload } = sanitizeExamForCloud(rawCloned, activeOwnerId);
+      const cloned: Exam = {
+        id: cleanId,
+        namaUjian: payload.namaUjian,
+        mapel: payload.mapel,
+        kelas: payload.kelas,
+        jumlahSoal: payload.jumlahSoal,
+        kapasitasLjk: payload.kapasitasLjk,
+        kunciJawaban: payload.kunciJawaban,
+      };
       createdExams.push(cloned);
-      createdIds.add(examDocId);
+      createdIds.add(cleanId);
+      pendingCloudExamsRef.current.set(cleanId, cloned);
+      explicitlyDeletedExamIdsRef.current.delete(cleanId);
 
-      batch.set(doc(db, 'exams', examDocId), {
-        schoolId: SCHOOL_ID,
-        ownerId: activeOwnerId,
-        namaUjian: cloned.namaUjian,
-        mapel: cloned.mapel,
-        kelas: targetKelas,
-        jumlahSoal: cloned.jumlahSoal,
-        kapasitasLjk: cloned.kapasitasLjk || DEFAULT_LJK_CAPACITY,
-        kunciJawaban: cloned.kunciJawaban,
-        createdAt: serverTimestamp(),
-      });
+      batch.set(doc(db, 'exams', cleanId), payload);
     }
 
+    savePendingCloudExams(pendingCloudExamsRef.current);
     setExams((prev) => {
-      const next = [...createdExams, ...prev.filter((item) => !createdIds.has(item.id))];
+      const next = sortExamsChronologically([
+        ...createdExams,
+        ...prev.filter((item) => !createdIds.has(item.id)),
+      ]);
       saveCachedExams(next);
       return next;
     });
 
     try {
       await batch.commit();
+      for (const ex of createdExams) {
+        pendingCloudExamsRef.current.delete(ex.id);
+      }
+      savePendingCloudExams(pendingCloudExamsRef.current);
       showNotification(
-        `Paket ujian ${sourceExam.mapel} berhasil disalin ke ${cleanTargets.length} kelas (${cleanTargets.join(', ')})!`
+        `Paket ujian ${sourceExam.mapel} berhasil disalin permanen ke ${cleanTargets.length} kelas (${cleanTargets.join(', ')})!`
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'exams');
@@ -2179,6 +2353,9 @@ export default function App() {
 
   async function handleDeleteExam(id: string) {
     const targetExam = exams.find((e) => e.id === id);
+    explicitlyDeletedExamIdsRef.current.add(id);
+    pendingCloudExamsRef.current.delete(id);
+    savePendingCloudExams(pendingCloudExamsRef.current);
     try {
       localStorage.setItem('evalscan_starter_deleted', 'true');
     } catch {
@@ -2187,14 +2364,14 @@ export default function App() {
 
     setExams((prev) => {
       const filtered = prev.filter((e) => e.id !== id);
-      saveCachedExams(filtered);
+      saveCachedExams(filtered, true);
       if (selectedExamId === id) {
         setSelectedExamId(filtered[0]?.id || '');
       }
       return filtered;
     });
 
-    // Hapus juga bundel rekap nilai yang terkait dengan paket ujian PAS ini agar bersih
+    // Hapus juga bundel rekap nilai yang terkait dengan paket ujian ini agar bersih
     const relatedBundleIds: string[] = [];
     for (const [bId, bundle] of resultBundlesRef.current.entries()) {
       if (bundle.examId === id) {
@@ -2217,7 +2394,7 @@ export default function App() {
     }
 
     showNotification(
-      `Data ujian "${targetExam?.namaUjian || 'PAS'} - ${targetExam?.mapel || ''}" (${targetExam?.kelas || ''}) beserta rekap nilainya berhasil dihapus.`
+      `Data ujian "${targetExam?.namaUjian || 'Ujian'} - ${targetExam?.mapel || ''}" (${targetExam?.kelas || ''}) beserta rekap nilainya berhasil dihapus.`
     );
   }
 
@@ -2229,8 +2406,13 @@ export default function App() {
     }
 
     const examIdsToDelete = exams.map((e) => e.id);
+    for (const exId of examIdsToDelete) {
+      explicitlyDeletedExamIdsRef.current.add(exId);
+    }
+    pendingCloudExamsRef.current.clear();
+    savePendingCloudExams(pendingCloudExamsRef.current);
     setExams([]);
-    saveCachedExams([]);
+    saveCachedExams([], true);
     setSelectedExamId('');
 
     // Bersihkan juga bundel hasil ujian terkait

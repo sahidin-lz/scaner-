@@ -14,6 +14,8 @@ import {
   Printer,
   Upload,
   RefreshCw,
+  Calendar,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   generateTwoInOneLJKPdf,
@@ -27,6 +29,15 @@ import {
 } from '../lib/ljkGenerator';
 import { OPTIONS } from '../lib/ljkLayout';
 import { analyzeWeightCombinationsFor100 } from '../lib/excelHelper';
+import {
+  ASAS_GANJIL_62_SPECS,
+  buildExamDocId,
+  formatExamNameWithIsoDate,
+  groupExamsByDate,
+  resolveExamSchedule,
+  sortExamsChronologically,
+  stripScheduleDateFromExamName,
+} from '../lib/asasGanjilPresets';
 
 interface Props {
   exams: Exam[];
@@ -149,11 +160,14 @@ export default function ExamPage({
 
   const [filterAngkatanCard, setFilterAngkatanCard] = useState<'SEMUA' | 'Kelas 10' | 'Kelas 11' | 'Kelas 12'>('SEMUA');
   const [filterKelasCard, setFilterKelasCard] = useState<string>('SEMUA');
+  const [filterTanggalCard, setFilterTanggalCard] = useState<string>('SEMUA');
   const [selectedFormAngkatan, setSelectedFormAngkatan] = useState<'Kelas 10' | 'Kelas 11' | 'Kelas 12' | ''>('Kelas 10');
   const [selectedPrintAngkatan, setSelectedPrintAngkatan] = useState<'Kelas 10' | 'Kelas 11' | 'Kelas 12'>('Kelas 10');
   const [printClassOverrideByExam, setPrintClassOverrideByExam] = useState<Record<string, string>>({});
   const [printMultiClassesByExam, setPrintMultiClassesByExam] = useState<Record<string, string[]>>({});
   const [autoLock100, setAutoLock100] = useState<boolean>(true);
+  const [confirmDeleteExam, setConfirmDeleteExam] = useState<Exam | null>(null);
+  const [examDateInput, setExamDateInput] = useState<string>('2026-12-11');
 
   // State Edit Kunci Jawaban Langsung per Nomor Soal (Modal 1 & Modal 2)
   const [editingManagedKeyNo, setEditingManagedKeyNo] = useState<string | null>(null);
@@ -299,17 +313,47 @@ export default function ExamPage({
     return allClassOptions.filter((kls) => detectAngkatanFromKelas(kls) === filterAngkatanCard);
   }, [allClassOptions, filterAngkatanCard]);
 
+  const sortedAllExams = React.useMemo(() => sortExamsChronologically(exams), [exams]);
+
+  const allDateGroups = React.useMemo(
+    () => groupExamsByDate(sortedAllExams),
+    [sortedAllExams]
+  );
+
+  const missingAsasCount = React.useMemo(() => {
+    const existingById = new Set(exams.map((e) => e.id));
+    const existingByPair = new Set(
+      exams.map(
+        (e) =>
+          `${(e.kelas || '').trim().toLowerCase()}::${(e.mapel || '').trim().toLowerCase()}`
+      )
+    );
+    return ASAS_GANJIL_62_SPECS.filter((spec) => {
+      const id = buildExamDocId(spec.mapel, spec.kelas);
+      const pairKey = `${spec.kelas.trim().toLowerCase()}::${spec.mapel.trim().toLowerCase()}`;
+      return !existingById.has(id) && !existingByPair.has(pairKey);
+    }).length;
+  }, [exams]);
+
   const visibleExams = React.useMemo(() => {
-    return exams.filter((e) => {
+    return sortedAllExams.filter((e) => {
       if (filterAngkatanCard !== 'SEMUA' && detectAngkatanFromKelas(e.kelas) !== filterAngkatanCard) {
         return false;
       }
       if (filterKelasCard !== 'SEMUA' && e.kelas !== filterKelasCard) {
         return false;
       }
+      if (filterTanggalCard !== 'SEMUA' && resolveExamSchedule(e).dateKey !== filterTanggalCard) {
+        return false;
+      }
       return true;
     });
-  }, [exams, filterAngkatanCard, filterKelasCard]);
+  }, [sortedAllExams, filterAngkatanCard, filterKelasCard, filterTanggalCard]);
+
+  const visibleDateGroups = React.useMemo(
+    () => groupExamsByDate(visibleExams),
+    [visibleExams]
+  );
 
   function resolveStudentsForSingleClass(requestedKelasRaw: string, allowGradeFallback = false): {
     targetKelasLabel: string;
@@ -409,7 +453,11 @@ export default function ExamPage({
     onChangeKelasGuru(ex.kelas);
     onChangeSelectedKelasList([ex.kelas]);
     onChangeMapelGuru(ex.mapel);
-    onChangeNamaUjian(ex.namaUjian);
+    const sched = resolveExamSchedule(ex);
+    setExamDateInput(sched.isoDate || '');
+    onChangeNamaUjian(
+      sched.isoDate ? formatExamNameWithIsoDate(ex.namaUjian, sched.isoDate) : ex.namaUjian
+    );
     onChangeJumlahSoal(ex.jumlahSoal);
 
     const keyItems = Array.from({ length: ex.jumlahSoal }, (_, idx) => {
@@ -696,7 +744,7 @@ export default function ExamPage({
   }
 
   const filteredMapModalExams = React.useMemo(() => {
-    return exams.filter((e) => {
+    return sortedAllExams.filter((e) => {
       if (
         mapModalAngkatanFilter !== 'SEMUA' &&
         detectAngkatanFromKelas(e.kelas) !== mapModalAngkatanFilter
@@ -705,7 +753,7 @@ export default function ExamPage({
       }
       return true;
     });
-  }, [exams, mapModalAngkatanFilter]);
+  }, [sortedAllExams, mapModalAngkatanFilter]);
 
   function toggleCheckMapExamId(examId: string) {
     setCheckedMapExamIds((prev) =>
@@ -732,7 +780,7 @@ export default function ExamPage({
   }, [openMapIdentityTrigger]);
 
   async function handleDownloadSelectedMapIdentitiesPdf() {
-    const selectedExams = exams.filter((e) => checkedMapExamIds.includes(e.id));
+    const selectedExams = sortedAllExams.filter((e) => checkedMapExamIds.includes(e.id));
     if (selectedExams.length === 0) {
       showNotification(
         'Silakan centang minimal 1 paket ujian yang ingin dibuatkan PDF Identitas Map Soal.',
@@ -776,14 +824,31 @@ export default function ExamPage({
       <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
         <div className="min-w-0">
           <h1 className="text-base sm:text-lg font-bold text-slate-900">
-            Daftar Paket Ujian ({visibleExams.length})
+            Bank Soal &amp; Jadwal Ujian ({visibleExams.length} Paket)
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Pilih angkatan terlebih dahulu untuk memfilter kelas, atau langsung pindai LJK
+            Diurutkan otomatis dari tanggal ujian paling awal · Tersimpan aman di Cloud Firebase
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Filter Tanggal Ujian (Urut Paling Awal) */}
+          {allDateGroups.length > 1 && (
+            <select
+              value={filterTanggalCard}
+              onChange={(e) => setFilterTanggalCard(e.target.value)}
+              className="border border-indigo-300 bg-indigo-50/60 rounded-xl px-3 py-2 text-xs font-bold text-indigo-950"
+            >
+              <option value="SEMUA">Semua Tanggal ({allDateGroups.length} Hari)</option>
+              {allDateGroups.map((grp) => (
+                <option key={grp.dateKey} value={grp.dateKey}>
+                  {grp.dayIndex ? `Hari ${grp.dayIndex} · ` : ''}
+                  {grp.shortLabel} ({grp.exams.length} Paket)
+                </option>
+              ))}
+            </select>
+          )}
+
           {/* Langkah 1: Pilih Angkatan Dulu */}
           <select
             value={filterAngkatanCard}
@@ -850,16 +915,22 @@ export default function ExamPage({
             </span>
           </button>
 
-          {onGenerateAsasPreset62 && exams.length < 62 && (
+          {onGenerateAsasPreset62 && missingAsasCount > 0 && (
             <button
               type="button"
               disabled={loading}
               onClick={onGenerateAsasPreset62}
               className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-              title="Buat langsung seluruh 62 paket bank soal ASAS Ganjil 2026/2027 sesuai nama kelas lengkap"
+              title="Tambahkan paket bank soal ASAS Ganjil 2026/2027 yang belum ada tanpa menimpa soal yang sudah dibuat"
             >
               <CheckSquare className="w-3.5 h-3.5 shrink-0" />
-              <span>{loading ? 'Membuat 62 Paket...' : 'Buat 62 Paket ASAS'}</span>
+              <span>
+                {loading
+                  ? 'Menyimpan Paket...'
+                  : missingAsasCount === 62
+                  ? 'Buat 62 Paket ASAS'
+                  : `Lengkapi ${missingAsasCount} Paket ASAS`}
+              </span>
             </button>
           )}
 
@@ -867,6 +938,9 @@ export default function ExamPage({
             type="button"
             onClick={() => {
               setSelectedFormAngkatan('');
+              const defaultDate = examDateInput || '2026-12-11';
+              setExamDateInput(defaultDate);
+              onChangeNamaUjian(formatExamNameWithIsoDate(namaUjian, defaultDate));
               setShowKeyFormModal(true);
             }}
             className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
@@ -907,37 +981,62 @@ export default function ExamPage({
 
       {/* DAFTAR KARTU PAKET UJIAN: Bersih, Ringan, Tidak Menumpuk */}
       {visibleExams.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-2xl py-12 px-4 text-center space-y-3 shadow-xs">
-          <p className="text-sm font-bold text-slate-800">
-            Belum Ada Paket Ujian Tersimpan
-          </p>
-          <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-            Klik tombol di bawah untuk langsung membuat 62 Paket Bank Soal ASAS Ganjil 2026/2027 (Kelas Lengkap), buat paket baru, atau pulihkan dari Backup (.json).
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-            {onGenerateAsasPreset62 && (
-              <button
-                type="button"
-                disabled={loading}
-                onClick={onGenerateAsasPreset62}
-                className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <CheckSquare className="w-4 h-4" />
-                {loading ? 'Membuat 62 Paket...' : 'Buat Langsung 62 Paket ASAS 2026/2027'}
-              </button>
-            )}
-
+        exams.length > 0 ? (
+          <div className="bg-white border border-slate-200 rounded-2xl py-10 px-4 text-center space-y-3 shadow-xs">
+            <p className="text-sm font-bold text-slate-800">
+              Tidak ada bank soal pada filter tanggal / kelas ini
+            </p>
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Seluruh <strong>{exams.length} paket bank soal</strong> Anda tetap tersimpan aman di
+              Cloud Firebase.
+            </p>
             <button
               type="button"
               onClick={() => {
-                setSelectedFormAngkatan('');
-                setShowKeyFormModal(true);
+                setFilterTanggalCard('SEMUA');
+                setFilterAngkatanCard('SEMUA');
+                setFilterKelasCard('SEMUA');
               }}
-              className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold cursor-pointer"
             >
-              <Plus className="w-4 h-4" />
-              Buat Paket Ujian / Upload Kunci
+              Tampilkan Semua Tanggal &amp; Kelas ({exams.length} Paket)
             </button>
+          </div>
+        ) : (
+          <div className="bg-white border border-slate-200 rounded-2xl py-12 px-4 text-center space-y-3 shadow-xs">
+            <p className="text-sm font-bold text-slate-800">
+              Belum Ada Paket Ujian Tersimpan
+            </p>
+            <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+              Klik tombol di bawah untuk langsung membuat 62 Paket Bank Soal ASAS Ganjil 2026/2027 (Kelas Lengkap), buat paket baru, atau pulihkan dari Backup (.json).
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {onGenerateAsasPreset62 && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={onGenerateAsasPreset62}
+                  className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+                >
+                  <CheckSquare className="w-4 h-4" />
+                  {loading ? 'Membuat 62 Paket...' : 'Buat Langsung 62 Paket ASAS 2026/2027'}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFormAngkatan('');
+                  const defaultDate = examDateInput || '2026-12-11';
+                  setExamDateInput(defaultDate);
+                  onChangeNamaUjian(formatExamNameWithIsoDate(namaUjian, defaultDate));
+                  setShowKeyFormModal(true);
+                }}
+                className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                Buat Paket Ujian / Upload Kunci
+              </button>
 
             {onForceSyncExamsToCloud && (
               <button
@@ -963,8 +1062,9 @@ export default function ExamPage({
                 />
               </label>
             )}
+            </div>
           </div>
-        </div>
+        )
       ) : (
         <div className="space-y-3">
           {/* BAR MENU CEKLIS & DOWNLOAD IDENTITAS MAP SOAL (PDF) */}
@@ -1030,111 +1130,201 @@ export default function ExamPage({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-          {visibleExams.map((ex) => {
-            const { targetKelasLabel, targetStudents, hasRegisteredRoster } =
-              resolveStudentsForExamPrint(ex);
-            const targetTotal = targetStudents.length;
-            const scannedCount =
-              resultsCountByExamAndClass(ex.id, targetKelasLabel) ||
-              resultsCountByExamAndClass(ex.id, ex.kelas);
-            const isSelected = selectedExam?.id === ex.id;
+          {/* DAFTAR BANK SOAL DIKELOMPOKKAN PER TANGGAL (URUTAN PALING AWAL DI ATAS) */}
+          <div className="space-y-5">
+            {visibleDateGroups.map((group) => {
+              const allGroupChecked =
+                group.exams.length > 0 &&
+                group.exams.every((ex) => checkedMapExamIds.includes(ex.id));
 
-            return (
-              <div
-                key={ex.id}
-                onClick={() => onSelectExamId(ex.id)}
-                className={`bg-white border rounded-2xl p-4 flex flex-col justify-between gap-4 transition-all cursor-pointer shadow-xs ${
-                  isSelected
-                    ? 'border-blue-600 ring-2 ring-blue-600/10'
-                    : 'border-slate-200 hover:border-slate-300'
-                }`}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checkedMapExamIds.includes(ex.id)}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={() => toggleCheckMapExamId(ex.id)}
-                        title="Centang paket ini untuk cetak PDF Identitas Map Soal"
-                        className="mt-1 rounded text-emerald-600 cursor-pointer shrink-0 w-4 h-4"
+              return (
+                <section
+                  key={group.dateKey}
+                  className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs"
+                >
+                  {/* HEADER TANGGAL UJIAN */}
+                  <div
+                    className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2 ${
+                      group.hasDate
+                        ? 'bg-slate-900 text-white border-slate-800'
+                        : 'bg-slate-100 text-slate-800 border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Calendar
+                        className={`w-4 h-4 shrink-0 ${
+                          group.hasDate ? 'text-blue-400' : 'text-slate-500'
+                        }`}
                       />
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-xs text-slate-500">
-                          <strong className="text-blue-700 font-semibold">
-                            {targetKelasLabel}
-                          </strong>
-                          <span aria-hidden="true">·</span>
-                          <span className="truncate">{ex.namaUjian}</span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-sm sm:text-base font-bold leading-tight">
+                            {group.displayLabel}
+                          </h2>
+                          {group.dayIndex === 1 && (
+                            <span className="px-2 py-0.5 rounded-md bg-blue-600 text-white text-[10px] font-bold uppercase tracking-wide">
+                              Hari Ke-1 · Ujian Paling Awal
+                            </span>
+                          )}
+                          {group.dayIndex && group.dayIndex > 1 && (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-200 border border-slate-700 text-[10px] font-semibold">
+                              Hari Ke-{group.dayIndex}
+                            </span>
+                          )}
                         </div>
-                        <h2 className="text-base font-bold text-slate-900 truncate mt-0.5">
-                          {ex.mapel}
-                        </h2>
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteExam(ex.id);
-                      }}
-                      title="Hapus paket ujian ini"
-                      className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-3 text-xs shrink-0">
+                      <label
+                        className={`inline-flex items-center gap-1.5 cursor-pointer select-none font-semibold ${
+                          group.hasDate ? 'text-slate-200 hover:text-white' : 'text-slate-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={allGroupChecked}
+                          onChange={() => {
+                            const groupIds = group.exams.map((e) => e.id);
+                            if (allGroupChecked) {
+                              const set = new Set(groupIds);
+                              setCheckedMapExamIds((prev) => prev.filter((id) => !set.has(id)));
+                            } else {
+                              setCheckedMapExamIds((prev) =>
+                                Array.from(new Set([...prev, ...groupIds]))
+                              );
+                            }
+                          }}
+                          className="rounded text-emerald-500 w-3.5 h-3.5 cursor-pointer"
+                        />
+                        <span>Centang Hari Ini</span>
+                      </label>
+                      <span
+                        className={`font-mono font-bold px-2.5 py-0.5 rounded-lg ${
+                          group.hasDate
+                            ? 'bg-slate-800 text-blue-300'
+                            : 'bg-white text-slate-700 border border-slate-300'
+                        }`}
+                      >
+                        {group.exams.length} Bank Soal
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="flex items-center justify-between text-xs text-slate-600 font-mono tabular-nums pt-1">
-                    <span>{ex.jumlahSoal} Soal</span>
-                    <span>
-                      Terkoreksi:{' '}
-                      <strong className="text-slate-900">
-                        {scannedCount}/{targetTotal}
-                      </strong>
-                    </span>
+                  {/* BANK SOAL DI BAWAH TANGGAL TERSEBUT */}
+                  <div className="p-3.5 sm:p-4 bg-slate-50/60 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {group.exams.map((ex) => {
+                      const { targetKelasLabel, targetStudents, hasRegisteredRoster } =
+                        resolveStudentsForExamPrint(ex);
+                      const targetTotal = targetStudents.length;
+                      const scannedCount =
+                        resultsCountByExamAndClass(ex.id, targetKelasLabel) ||
+                        resultsCountByExamAndClass(ex.id, ex.kelas);
+                      const isSelected = selectedExam?.id === ex.id;
+                      const keyEntries = Object.values(ex.kunciJawaban || {});
+                      const pgkCount = keyEntries.filter(
+                        (k) => k && (k.type === 'PGK' || (Array.isArray(k.answers) && k.answers.length > 1))
+                      ).length;
+                      const pgCount = Math.max(0, ex.jumlahSoal - pgkCount);
+
+                      return (
+                        <div
+                          key={ex.id}
+                          onClick={() => onSelectExamId(ex.id)}
+                          className={`bg-white border rounded-xl p-3.5 flex flex-col justify-between gap-3.5 transition-all cursor-pointer shadow-2xs ${
+                            isSelected
+                              ? 'border-blue-600 ring-2 ring-blue-600/15'
+                              : 'border-slate-200 hover:border-slate-300'
+                          }`}
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-start gap-2.5 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checkedMapExamIds.includes(ex.id)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={() => toggleCheckMapExamId(ex.id)}
+                                  title="Centang paket ini untuk cetak PDF Identitas Map Soal"
+                                  className="mt-1 rounded text-emerald-600 cursor-pointer shrink-0 w-4 h-4"
+                                />
+                                <div className="min-w-0">
+                                  <div className="text-xs font-bold text-blue-700 truncate">
+                                    {targetKelasLabel}
+                                  </div>
+                                  <h3 className="text-sm sm:text-[15px] font-bold text-slate-900 leading-snug mt-0.5 line-clamp-2">
+                                    {ex.mapel}
+                                  </h3>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteExam(ex);
+                                }}
+                                title="Hapus paket ujian ini (dengan konfirmasi)"
+                                className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+
+                            <div className="flex items-center justify-between text-xs text-slate-600 font-mono tabular-nums pt-0.5">
+                              <span>
+                                {ex.jumlahSoal} Soal
+                                {pgkCount > 0 ? ` (${pgCount} PG + ${pgkCount} PGK)` : ''}
+                              </span>
+                              <span>
+                                Terkoreksi:{' '}
+                                <strong className="text-slate-900">
+                                  {scannedCount}/{targetTotal}
+                                </strong>
+                              </span>
+                            </div>
+
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {hasRegisteredRoster
+                                ? `✓ ${targetStudents.length} Siswa Lengkap (${targetKelasLabel})`
+                                : `• ${targetStudents.length} LJK Presensi (${targetKelasLabel})`}
+                            </div>
+                          </div>
+
+                          {/* 2 Tombol Rapi: Mulai Scan & Cetak/Kunci */}
+                          <div className="pt-2.5 border-t border-slate-100 flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onStartFullscreenScan(ex, targetKelasLabel);
+                              }}
+                              className="flex-1 py-2 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <ScanLine className="w-3.5 h-3.5 shrink-0" />
+                              Mulai Scan
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openManageExamModal(ex, 'cetak');
+                              }}
+                              className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                              title="Menu Cetak LJK, Edit Kunci Jawaban & Pilih Kelas Siswa"
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                              Cetak &amp; Kunci
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-
-                  <div className="text-[11px] text-slate-500 truncate">
-                    {hasRegisteredRoster
-                      ? `✓ ${targetStudents.length} Nama Siswa Lengkap (${targetKelasLabel})`
-                      : `• ${targetStudents.length} LJK Presensi (${targetKelasLabel})`}
-                  </div>
-                </div>
-
-                {/* Hanya 2 Tombol Rapi di Kartu Depan: Mulai Scan & Menu Cetak/Kunci */}
-                <div className="pt-3 border-t border-slate-100 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onStartFullscreenScan(ex, targetKelasLabel);
-                    }}
-                    className="flex-1 py-2.5 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <ScanLine className="w-3.5 h-3.5 shrink-0" />
-                    Mulai Scan
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openManageExamModal(ex, 'cetak');
-                    }}
-                    className="py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-                    title="Menu Cetak LJK, Lihat Kunci Jawaban & Pilih Kelas Siswa"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-                    Cetak &amp; Kunci
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+                </section>
+              );
+            })}
           </div>
         </div>
       )}
@@ -1842,14 +2032,14 @@ export default function ExamPage({
               <button
                 type="button"
                 onClick={() => {
-                  const idToRemove = activeManagedExam.id;
+                  const target = activeManagedExam;
                   setManagedExam(null);
-                  onDeleteExam(idToRemove);
+                  setConfirmDeleteExam(target);
                 }}
                 className="px-3 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                Hapus Paket PAS Ini
+                Hapus Paket Ini
               </button>
 
               <div className="flex items-center gap-2">
@@ -2165,16 +2355,44 @@ export default function ExamPage({
                 )}
               </div>
 
-              <div className="sm:col-span-2">
+              <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  4. Nama Kegiatan Ujian / PAS
+                  4A. Tanggal Pelaksanaan Ujian
+                </label>
+                <input
+                  type="date"
+                  value={examDateInput}
+                  onChange={(e) => {
+                    const nextDate = e.target.value;
+                    setExamDateInput(nextDate);
+                    onChangeNamaUjian(formatExamNameWithIsoDate(namaUjian, nextDate));
+                  }}
+                  className="w-full border border-indigo-400 bg-indigo-50/40 rounded-lg px-3 py-2 text-xs font-bold text-slate-900"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">
+                  Otomatis mengelompokkan bank soal urut dari tanggal paling awal
+                </span>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  4B. Nama Kegiatan Ujian / ASAS
                 </label>
                 <input
                   type="text"
-                  value={namaUjian}
-                  onChange={(e) => onChangeNamaUjian(e.target.value)}
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"
+                  value={stripScheduleDateFromExamName(namaUjian)}
+                  onChange={(e) => {
+                    const base = e.target.value;
+                    onChangeNamaUjian(
+                      examDateInput ? formatExamNameWithIsoDate(base, examDateInput) : base
+                    );
+                  }}
+                  placeholder="ASAS Ganjil 2026/2027"
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs font-semibold text-slate-900"
                 />
+                <span className="text-[10px] text-slate-500 mt-0.5 block truncate">
+                  Label tersimpan: <strong>{namaUjian}</strong>
+                </span>
               </div>
             </div>
 
@@ -2684,6 +2902,7 @@ export default function ExamPage({
                   filteredMapModalExams.map((ex, idx) => {
                     const isChecked = checkedMapExamIds.includes(ex.id);
                     const { targetKelasLabel, targetStudents } = resolveStudentsForExamPrint(ex);
+                    const sched = resolveExamSchedule(ex);
                     return (
                       <label
                         key={ex.id}
@@ -2713,7 +2932,7 @@ export default function ExamPage({
                               {ex.mapel}
                             </p>
                             <p className="text-[10px] text-slate-500 truncate">
-                              {ex.namaUjian} · {ex.jumlahSoal} Soal · {targetStudents.length} Siswa
+                              {sched.shortLabel} · {ex.jumlahSoal} Soal · {targetStudents.length} Siswa
                             </p>
                           </div>
                         </div>
@@ -2891,6 +3110,51 @@ export default function ExamPage({
                   </span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* MODAL KONFIRMASI HAPUS PAKET (MENCEGAH PAKET SOAL TERHAPUS TIDAK SENGAJA DI HP) */}
+      {confirmDeleteExam && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-xl">
+            <div className="flex items-start gap-3">
+              <div className="p-2 bg-red-100 text-red-600 rounded-xl shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Yakin ingin menghapus paket soal ini?
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Paket <strong className="text-slate-900">{confirmDeleteExam.mapel}</strong> ·{' '}
+                  <strong className="text-blue-700">{confirmDeleteExam.kelas}</strong> (
+                  {confirmDeleteExam.jumlahSoal} Soal) akan dihapus permanen dari Cloud Firebase
+                  beserta hasil scan terkait.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteExam(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                Batal (Pertahankan)
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const idToDelete = confirmDeleteExam.id;
+                  setConfirmDeleteExam(null);
+                  await onDeleteExam(idToDelete);
+                }}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Ya, Hapus Permanen
+              </button>
             </div>
           </div>
         </div>

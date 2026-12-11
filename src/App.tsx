@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   collection,
+  getDocs,
   setDoc,
   deleteDoc,
   doc,
@@ -127,42 +128,6 @@ const INDONESIAN_SUBJECTS: Subject[] = [
   { id: 'sub_ski', kode: 'SKI', namaMapel: 'Sejarah Kebudayaan Islam (SKI)', jenjang: 'Kelas 10, 11 & 12', defaultSoal: 40 },
 ];
 
-const SAMPLE_DUMMY_NAMES = new Set([
-  'aditya pratama',
-  'bunga citra lestari',
-  'cahyo nugroho',
-  'dinda kirana putri',
-  'eko prasetyo',
-  'farhan maulana',
-]);
-
-function isDummyOrNonTemplateKelas10Roster(kelas: string, siswaMap?: Record<string, Student>): boolean {
-  const cleanKls = (kelas || '').trim();
-  const lowerKls = cleanKls.toLowerCase();
-  // Hapus kelas generik bawaan ('Kelas 10', 'Kelas 11', 'Kelas 12', 'XI-A', 'XI-B') atau kelas selain Kelas 10 template
-  if (
-    !cleanKls ||
-    lowerKls === 'kelas 10' ||
-    lowerKls === 'kelas 11' ||
-    lowerKls === 'kelas 12' ||
-    lowerKls === 'xi-a' ||
-    lowerKls === 'xi-b' ||
-    !/\b(10|x)\b/i.test(cleanKls)
-  ) {
-    return true;
-  }
-  if (siswaMap) {
-    const entries = Object.values(siswaMap);
-    if (entries.length === 0) return true;
-    const allDummy = entries.every((s) => {
-      const n = (s?.nama || '').trim().toLowerCase();
-      return !n || n.startsWith('peserta ') || SAMPLE_DUMMY_NAMES.has(n);
-    });
-    if (allDummy) return true;
-  }
-  return false;
-}
-
 function isSubjectMatchingJenjang(sub: Subject, selectedJenjang: string): boolean {
   if (selectedJenjang === 'SEMUA') return true;
   const subJenjang = sub.jenjang || 'Kelas 10, 11 & 12';
@@ -229,21 +194,48 @@ const DEFAULT_STARTER_EXAM: Exam = {
   }, {}),
 };
 
-function ensureOneTimeCleanLocalStorage() {
-  try {
-    if (localStorage.getItem('evalscan_clean_local_v3') !== 'true') {
-      localStorage.removeItem('evalscan_local_exams');
-      localStorage.removeItem('evalscan_local_result_bundles');
-      localStorage.setItem('evalscan_starter_deleted', 'true');
-      localStorage.setItem('evalscan_clean_local_v3', 'true');
+function sanitizeExamForCloud(ex: Exam, ownerId: string) {
+  const cleanId = (ex.id || `ex_${Date.now().toString(36)}`)
+    .replace(/[^a-zA-Z0-9_\-]/g, '_')
+    .slice(0, 120);
+  const cleanNamaUjian = (ex.namaUjian || 'Penilaian Sekolah').trim().slice(0, 120) || 'Penilaian Sekolah';
+  const cleanMapel = (ex.mapel || 'Mata Pelajaran').trim().slice(0, 100) || 'Mata Pelajaran';
+  const cleanKelas = (ex.kelas || 'Kelas 10').trim().slice(0, 50) || 'Kelas 10';
+  const clampedSoal = Math.min(50, Math.max(1, Number(ex.jumlahSoal) || 1));
+  const clampedCap = Math.min(50, Math.max(10, Number(ex.kapasitasLjk) || DEFAULT_LJK_CAPACITY));
+
+  const safeKunci: Record<string, QuestionKey> = {};
+  const rawEntries = Object.entries(ex.kunciJawaban || {}).slice(0, 50);
+  for (const [qNo, qVal] of rawEntries) {
+    if (qVal && Array.isArray(qVal.answers) && qVal.answers.length > 0) {
+      safeKunci[String(qNo)] = {
+        type: qVal.type === 'PGK' || qVal.answers.length > 1 ? 'PGK' : 'PG',
+        answers: qVal.answers,
+        weight: Math.max(0.05, Number(qVal.weight) || 2),
+      };
     }
-  } catch {
-    // Abaikan error storage
   }
+  if (Object.keys(safeKunci).length === 0) {
+    safeKunci['1'] = { type: 'PG', answers: ['A'], weight: 2 };
+  }
+
+  return {
+    id: cleanId,
+    payload: {
+      schoolId: SCHOOL_ID,
+      ownerId,
+      namaUjian: cleanNamaUjian,
+      mapel: cleanMapel,
+      kelas: cleanKelas,
+      jumlahSoal: clampedSoal,
+      kapasitasLjk: clampedCap,
+      kunciJawaban: safeKunci,
+      createdAt: serverTimestamp(),
+    },
+  };
 }
 
 function loadCachedExams(): Exam[] {
-  ensureOneTimeCleanLocalStorage();
   try {
     const raw = localStorage.getItem('evalscan_local_exams');
     if (raw) {
@@ -283,14 +275,13 @@ interface ClassResultBundleDoc {
 }
 
 function loadCachedRosterBundles(): Map<string, ClassRosterDoc> {
-  ensureOneTimeCleanLocalStorage();
   const map = new Map<string, ClassRosterDoc>();
   try {
     const raw = localStorage.getItem('evalscan_local_roster_bundles');
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, ClassRosterDoc>;
       for (const [k, v] of Object.entries(parsed)) {
-        if (v && v.kelas && !isDummyOrNonTemplateKelas10Roster(v.kelas, v.siswaMap)) {
+        if (v && v.kelas) {
           map.set(k, v);
         }
       }
@@ -537,7 +528,7 @@ export default function App() {
         if (bundle) {
           batch.set(doc(db, 'class_results', bId), {
             schoolId: SCHOOL_ID,
-            ownerId: bundle.ownerId || activeOwnerId,
+            ownerId: activeOwnerId,
             examId: bundle.examId,
             kelas: bundle.kelas,
             mapel: bundle.mapel,
@@ -576,7 +567,15 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  // Ref pencegah auto-recovery berulang dalam satu sesi
+  const didAutoSyncRostersRef = useRef(false);
+  const didHydrateLegacyStudentsRef = useRef(false);
+  const didAutoSyncExamsRef = useRef(false);
+  const isRecoveringExamsRef = useRef(false);
+  const didAutoSyncResultsRef = useRef(false);
+
   // Real-time Firestore listeners dengan Bundel Kelas (/class_rosters, /subjects, /exams, /class_results)
+  // AMAN: Tidak pernah menghapus data otomatis saat dibuka di browser/Gmail baru!
   useEffect(() => {
     if (!authReady) return;
 
@@ -586,39 +585,126 @@ export default function App() {
     );
     const unsubRosters = onSnapshot(
       rostersQuery,
-      { includeMetadataChanges: false },
+      { includeMetadataChanges: true },
       (snap) => {
-        const shouldPurgeRosters =
-          localStorage.getItem('evalscan_clean_rosters_v3') !== 'true';
         for (const change of snap.docChanges()) {
           if (change.type === 'removed') {
             rosterBundlesRef.current.delete(change.doc.id);
           } else {
             const data = change.doc.data() as ClassRosterDoc;
-            if (
-              shouldPurgeRosters &&
-              isDummyOrNonTemplateKelas10Roster(data.kelas, data.siswaMap)
-            ) {
-              rosterBundlesRef.current.delete(change.doc.id);
-              deleteDoc(doc(db, 'class_rosters', change.doc.id)).catch(() => {});
-            } else {
-              rosterBundlesRef.current.set(change.doc.id, {
-                schoolId: data.schoolId || SCHOOL_ID,
-                ownerId: data.ownerId || 'public_school',
-                kelas: data.kelas,
-                siswaMap: data.siswaMap || {},
-              });
-            }
-          }
-        }
-        if (shouldPurgeRosters) {
-          try {
-            localStorage.setItem('evalscan_clean_rosters_v3', 'true');
-          } catch {
-            // Abaikan error storage
+            rosterBundlesRef.current.set(change.doc.id, {
+              schoolId: data.schoolId || SCHOOL_ID,
+              ownerId: data.ownerId || 'public_school',
+              kelas: data.kelas,
+              siswaMap: data.siswaMap || {},
+            });
           }
         }
         rebuildStudentsFromBundles();
+
+        // Sinkronisasi & Pemulihan Otomatis saat snapshot server pertama diterima
+        if (!snap.metadata.fromCache && !didAutoSyncRostersRef.current) {
+          didAutoSyncRostersRef.current = true;
+          const serverIds = new Set(snap.docs.map((d) => d.id));
+
+          // 1. Jika perangkat ini punya roster kelas di cache lokal yang belum ada di Cloud, unggah ulang
+          const cachedLocalRosters = loadCachedRosterBundles();
+          const missingLocalRosters: Array<[string, ClassRosterDoc]> = [];
+          for (const [rId, bundle] of cachedLocalRosters.entries()) {
+            const cleanRId = rId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
+            const count = Object.keys(bundle.siswaMap || {}).length;
+            if (!serverIds.has(cleanRId) && bundle.kelas && count > 0) {
+              missingLocalRosters.push([cleanRId, bundle]);
+              rosterBundlesRef.current.set(cleanRId, bundle);
+            }
+          }
+          if (missingLocalRosters.length > 0) {
+            rebuildStudentsFromBundles();
+            const batch = writeBatch(db);
+            for (const [rId, bundle] of missingLocalRosters) {
+              const trimmedMap: Record<string, Student> = {};
+              for (const [k, st] of Object.entries(bundle.siswaMap || {}).slice(0, 120)) {
+                trimmedMap[k] = st;
+              }
+              batch.set(doc(db, 'class_rosters', rId), {
+                schoolId: SCHOOL_ID,
+                ownerId: activeOwnerId,
+                kelas: bundle.kelas.trim().slice(0, 50),
+                siswaMap: trimmedMap,
+                updatedAt: serverTimestamp(),
+              });
+            }
+            batch.commit().catch((err) =>
+              handleFirestoreError(err, OperationType.WRITE, 'class_rosters')
+            );
+          }
+
+          // 2. Pulihkan otomatis kelas yang hilang dari koleksi /students ke /class_rosters (Kelas 10, 11, 12)
+          if (rosterBundlesRef.current.size < 10 && !didHydrateLegacyStudentsRef.current) {
+            didHydrateLegacyStudentsRef.current = true;
+            getDocs(
+              query(collection(db, 'students'), where('schoolId', '==', SCHOOL_ID))
+            )
+              .then((legacySnap) => {
+                if (legacySnap.empty) return;
+                const grouped = new Map<string, Record<string, Student>>();
+                for (const d of legacySnap.docs) {
+                  const s = d.data() as Omit<Student, 'id'>;
+                  const cleanKls = (s.kelas || '').trim().slice(0, 50);
+                  const cleanNama = (s.nama || '').trim().slice(0, 120);
+                  const cleanPres = (s.presensi || '01').trim().padStart(2, '0').slice(0, 20);
+                  if (!cleanKls || !cleanNama) continue;
+                  const existingMap = grouped.get(cleanKls) || {};
+                  if (Object.keys(existingMap).length < 120) {
+                    existingMap[cleanPres] = {
+                      id: d.id,
+                      presensi: cleanPres,
+                      nama: cleanNama,
+                      kelas: cleanKls,
+                    };
+                    grouped.set(cleanKls, existingMap);
+                  }
+                }
+
+                const toWrite: Array<[string, ClassRosterDoc]> = [];
+                for (const [kls, siswaMap] of grouped.entries()) {
+                  const rId = getRosterDocId(kls);
+                  const existingBundle = rosterBundlesRef.current.get(rId);
+                  const existingCount = Object.keys(existingBundle?.siswaMap || {}).length;
+                  if (!existingBundle || Object.keys(siswaMap).length > existingCount) {
+                    const mergedDoc: ClassRosterDoc = {
+                      schoolId: SCHOOL_ID,
+                      ownerId: activeOwnerId,
+                      kelas: kls,
+                      siswaMap,
+                    };
+                    rosterBundlesRef.current.set(rId, mergedDoc);
+                    toWrite.push([rId, mergedDoc]);
+                  }
+                }
+
+                if (toWrite.length > 0) {
+                  rebuildStudentsFromBundles();
+                  const batch = writeBatch(db);
+                  for (const [rId, rDoc] of toWrite) {
+                    batch.set(doc(db, 'class_rosters', rId), {
+                      schoolId: SCHOOL_ID,
+                      ownerId: activeOwnerId,
+                      kelas: rDoc.kelas,
+                      siswaMap: rDoc.siswaMap,
+                      updatedAt: serverTimestamp(),
+                    });
+                  }
+                  batch.commit().catch((err) =>
+                    handleFirestoreError(err, OperationType.WRITE, 'class_rosters')
+                  );
+                }
+              })
+              .catch((err) =>
+                handleFirestoreError(err, OperationType.LIST, 'students')
+              );
+          }
+        }
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'class_rosters')
     );
@@ -655,44 +741,75 @@ export default function App() {
     );
     const unsubExams = onSnapshot(
       examsQuery,
-      { includeMetadataChanges: false },
+      { includeMetadataChanges: true },
       (snap) => {
-        const shouldPurgeExams =
-          localStorage.getItem('evalscan_clean_exams_v3') !== 'true';
-        if (shouldPurgeExams) {
-          for (const d of snap.docs) {
-            deleteDoc(doc(db, 'exams', d.id)).catch(() => {});
+        const serverExams: Exam[] = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<Exam, 'id'>),
+        }));
+
+        // Jika snapshot server pertama kosong (atau kehilangan mayoritas paket akibat bug pembersih lama)
+        // namun browser ini masih menyimpan cache paket ujian lokal, pulihkan otomatis paket yang hilang ke Cloud Firebase!
+        if (!snap.metadata.fromCache && !didAutoSyncExamsRef.current) {
+          didAutoSyncExamsRef.current = true;
+          const cachedLocal = loadCachedExams().filter(
+            (ex) => ex && ex.id && ex.mapel && ex.kelas && ex.kunciJawaban
+          );
+          const serverIdSet = new Set(serverExams.map((e) => e.id));
+          const missingInCloud = cachedLocal.filter((ex) => !serverIdSet.has(ex.id));
+          const shouldRecoverMissing =
+            missingInCloud.length > 0 &&
+            (serverExams.length === 0 || (cachedLocal.length >= 5 && serverExams.length <= 2));
+
+          if (shouldRecoverMissing) {
+            isRecoveringExamsRef.current = true;
+            const mergedExams = [...serverExams, ...missingInCloud];
+            setExams(mergedExams);
+            saveCachedExams(mergedExams);
+            setSelectedExamId((curr) =>
+              mergedExams.some((e) => e.id === curr) ? curr : mergedExams[0]?.id || ''
+            );
+
+            (async () => {
+              try {
+                const CHUNK = 200;
+                for (let i = 0; i < missingInCloud.length; i += CHUNK) {
+                  const chunk = missingInCloud.slice(i, i + CHUNK);
+                  const batch = writeBatch(db);
+                  for (const ex of chunk) {
+                    const { id: cleanId, payload } = sanitizeExamForCloud(ex, activeOwnerId);
+                    batch.set(doc(db, 'exams', cleanId), payload);
+                  }
+                  await batch.commit();
+                }
+                showNotification(
+                  `Berhasil menyinkronkan ulang ${missingInCloud.length} paket ujian ke Cloud Firebase!`
+                );
+              } catch (err) {
+                handleFirestoreError(err, OperationType.WRITE, 'exams');
+              } finally {
+                isRecoveringExamsRef.current = false;
+              }
+            })();
+            return;
           }
-          try {
-            localStorage.setItem('evalscan_clean_exams_v3', 'true');
-          } catch {
-            // Abaikan error storage
-          }
-          setExams([]);
-          saveCachedExams([]);
-          setSelectedExamId('');
+        }
+
+        // Jangan timpa state saat pemulihan paket ujian ke Cloud masih berlangsung
+        if (isRecoveringExamsRef.current && serverExams.length === 0) {
           return;
         }
 
-        setExams((prev) => {
-          const map = new Map<string, Exam>(prev.map((item) => [item.id, item]));
-          for (const change of snap.docChanges()) {
-            if (change.type === 'removed') {
-              map.delete(change.doc.id);
-            } else {
-              map.set(change.doc.id, {
-                id: change.doc.id,
-                ...(change.doc.data() as Omit<Exam, 'id'>),
-              });
-            }
-          }
-          const finalExams = Array.from(map.values());
-          saveCachedExams(finalExams);
-          setSelectedExamId((curr) =>
-            finalExams.some((e) => e.id === curr) ? curr : finalExams[0]?.id || ''
-          );
-          return finalExams;
-        });
+        // Jika server belum selesai sync (fromCache) dan kosong, pertahankan cache lokal sementara
+        if (snap.metadata.fromCache && serverExams.length === 0) {
+          return;
+        }
+
+        setExams(serverExams);
+        saveCachedExams(serverExams);
+        setSelectedExamId((curr) =>
+          serverExams.some((e) => e.id === curr) ? curr : serverExams[0]?.id || ''
+        );
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'exams')
     );
@@ -703,21 +820,46 @@ export default function App() {
     );
     const unsubClassResults = onSnapshot(
       classResultsQuery,
-      { includeMetadataChanges: false },
+      { includeMetadataChanges: true },
       (snap) => {
-        const shouldPurgeResults =
-          localStorage.getItem('evalscan_clean_results_v3') !== 'true';
-        if (shouldPurgeResults) {
-          for (const d of snap.docs) {
-            resultBundlesRef.current.delete(d.id);
-            deleteDoc(doc(db, 'class_results', d.id)).catch(() => {});
+        if (!snap.metadata.fromCache && !didAutoSyncResultsRef.current) {
+          didAutoSyncResultsRef.current = true;
+          if (snap.docs.length === 0) {
+            const cachedResults = loadCachedResultBundles();
+            if (cachedResults.size > 0) {
+              const batch = writeBatch(db);
+              let count = 0;
+              for (const [bId, bundle] of cachedResults.entries()) {
+                const cleanBId = bId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120);
+                if (!bundle.examId || !bundle.kelas || !bundle.mapel) continue;
+                resultBundlesRef.current.set(cleanBId, bundle);
+                const trimmedHasil: Record<string, StoredStudentResult> = {};
+                for (const [k, v] of Object.entries(bundle.hasilMap || {}).slice(0, 120)) {
+                  trimmedHasil[k] = v;
+                }
+                batch.set(doc(db, 'class_results', cleanBId), {
+                  schoolId: SCHOOL_ID,
+                  ownerId: activeOwnerId,
+                  examId: bundle.examId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 120),
+                  kelas: bundle.kelas.trim().slice(0, 50),
+                  mapel: bundle.mapel.trim().slice(0, 100),
+                  hasilMap: trimmedHasil,
+                  updatedAt: serverTimestamp(),
+                });
+                count++;
+              }
+              if (count > 0) {
+                rebuildResultsFromBundles();
+                batch.commit().catch((err) =>
+                  handleFirestoreError(err, OperationType.WRITE, 'class_results')
+                );
+                return;
+              }
+            }
           }
-          try {
-            localStorage.setItem('evalscan_clean_results_v3', 'true');
-          } catch {
-            // Abaikan error storage
-          }
-          rebuildResultsFromBundles();
+        }
+
+        if (snap.metadata.fromCache && snap.docs.length === 0) {
           return;
         }
 
@@ -752,7 +894,7 @@ export default function App() {
       unsubExams();
       unsubClassResults();
     };
-  }, [authReady, rebuildStudentsFromBundles, rebuildResultsFromBundles]);
+  }, [authReady, activeOwnerId, rebuildStudentsFromBundles, rebuildResultsFromBundles]);
 
   const selectedExam: Exam | null =
     exams.find((e) => e.id === selectedExamId) || exams[0] || null;
@@ -1724,7 +1866,7 @@ export default function App() {
     const examBatch = writeBatch(db);
 
     for (const targetKelas of targetClasses) {
-      const examDocId = `ex_${cleanMapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
+      const examDocId = `ex_${cleanMapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`.slice(0, 120);
 
       const newExamObj: Exam = {
         id: examDocId,
@@ -1814,7 +1956,7 @@ export default function App() {
     const batch = writeBatch(db);
 
     for (const targetKelas of cleanTargets) {
-      const examDocId = `ex_${sourceExam.mapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
+      const examDocId = `ex_${sourceExam.mapel.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${targetKelas.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`.slice(0, 120);
       const cloned: Exam = {
         ...sourceExam,
         id: examDocId,

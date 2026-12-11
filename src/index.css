@@ -7,6 +7,12 @@
     background-color: #f8fafc;
     color: #0f172a;
     -webkit-font-smoothing: antialiased;
+    overscroll-behavior-y: contain;
+  }
+
+  button, a, select, input, textarea, label {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
   }
 
   code, pre, .font-mono {

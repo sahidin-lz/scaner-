@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
+  ArrowLeft,
   CheckCircle2,
   AlertTriangle,
   LogIn,
@@ -2104,19 +2105,35 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 overflow-x-hidden">
       {/* Top Bar Contract: 3 Zones separated by gap-8 (1-line Brand, 3-4 clean nav links, 1 primary action) */}
-      <div className="w-full bg-white border-b border-slate-200">
-        <header className="max-w-5xl w-full mx-auto flex items-center justify-between gap-8 px-4 sm:px-6 py-3.5">
-          {/* Zone 1: Single text element wordmark */}
-          <a
-            href="#top"
-            onClick={(e) => {
-              e.preventDefault();
-              setTab('ujian');
-            }}
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
-          >
-            EvalScan LJK
-          </a>
+      <div className="w-full bg-white border-b border-slate-200 sticky top-0 z-30">
+        <header className="max-w-5xl w-full mx-auto flex items-center justify-between gap-3 sm:gap-8 px-3 sm:px-6 py-2.5 sm:py-3.5">
+          {/* Zone 1: Tombol Kembali cepat di HP saat di Rekap/Master + Wordmark */}
+          <div className="flex items-center gap-2 min-w-0">
+            {tab !== 'ujian' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRoleMode('guru');
+                  setTab('ujian');
+                }}
+                className="md:hidden px-2.5 py-2 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-800 rounded-xl text-xs font-bold inline-flex items-center gap-1 min-h-[44px] cursor-pointer shrink-0"
+                aria-label="Kembali ke Paket Ujian"
+              >
+                <ArrowLeft className="w-4 h-4 shrink-0" />
+                <span>Kembali</span>
+              </button>
+            )}
+            <a
+              href="#top"
+              onClick={(e) => {
+                e.preventDefault();
+                setTab('ujian');
+              }}
+              className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            >
+              EvalScan LJK
+            </a>
+          </div>
 
           {/* Zone 2: 3 Menu Inti + Tombol Buka Scanner Fullscreen */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
@@ -2195,7 +2212,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleAdminLogout}
-                className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 active:scale-95 rounded-xl transition-all whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer min-h-[44px] sm:min-h-0"
               >
                 <LogOut className="w-3.5 h-3.5 shrink-0" />
                 Keluar Admin
@@ -2204,7 +2221,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleRequestAdminMode}
-                className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 active:scale-95 rounded-xl transition-all whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer min-h-[44px] sm:min-h-0"
               >
                 <LogIn className="w-3.5 h-3.5 shrink-0" />
                 Admin
@@ -2471,72 +2488,80 @@ export default function App() {
         )}
       </main>
 
-      {/* Fixed Bottom Thumb-Zone Navigation Bar for Mobile Screen (md:hidden) */}
-      <nav
-        className={`fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid ${
-          isAdminLoggedIn ? 'grid-cols-5' : 'grid-cols-4'
-        } items-center h-16 md:hidden px-1.5`}
-      >
-        <button
-          type="button"
-          onClick={() => setTab('ujian')}
-          className={`flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors cursor-pointer ${
-            tab === 'ujian' ? 'text-blue-600 font-bold' : 'text-slate-500'
-          }`}
+      {/* Fixed Bottom Thumb-Zone Navigation Bar for Mobile Screen (md:hidden, disembunyikan saat kamera fullscreen aktif) */}
+      {!scannerFullscreenOpen && (
+        <nav
+          className={`fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid ${
+            isAdminLoggedIn ? 'grid-cols-5' : 'grid-cols-4'
+          } items-center gap-1 min-h-[64px] pb-[env(safe-area-inset-bottom)] md:hidden px-2 py-1.5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)]`}
         >
-          <FileText className="w-5 h-5" />
-          <span className="text-[10px] tracking-tight mt-0.5">Ujian &amp; LJK</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => setTab('ujian')}
+            className={`flex flex-col items-center justify-center min-h-[48px] rounded-xl transition-all active:scale-95 cursor-pointer ${
+              tab === 'ujian'
+                ? 'bg-blue-50 text-blue-700 font-bold'
+                : 'text-slate-600'
+            }`}
+          >
+            <FileText className="w-5 h-5" />
+            <span className="text-[10px] tracking-tight mt-0.5">Paket Ujian</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setRoleMode('guru');
-            setTab('ujian');
-            setMapIdentityModalTrigger((prev) => prev + 1);
-          }}
-          className="flex flex-col items-center justify-center min-h-[44px] rounded-xl text-emerald-700 font-bold cursor-pointer"
-        >
-          <Printer className="w-5 h-5" />
-          <span className="text-[10px] tracking-tight mt-0.5">Map Soal</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => openFullscreenScannerForExam(selectedExam, scanKelasFilter)}
-          className="flex flex-col items-center justify-center min-h-[44px] rounded-xl text-blue-600 font-bold cursor-pointer"
-        >
-          <ScanLine className="w-5 h-5" />
-          <span className="text-[10px] tracking-tight mt-0.5">Scan Kamera</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setTab('rekap')}
-          className={`flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors cursor-pointer ${
-            tab === 'rekap' ? 'text-blue-600 font-bold' : 'text-slate-500'
-          }`}
-        >
-          <BarChart3 className="w-5 h-5" />
-          <span className="text-[10px] tracking-tight mt-0.5">Rekap Nilai</span>
-        </button>
-
-        {isAdminLoggedIn && (
           <button
             type="button"
             onClick={() => {
-              setRoleMode('operator');
-              setTab('master');
+              setRoleMode('guru');
+              setTab('ujian');
+              setMapIdentityModalTrigger((prev) => prev + 1);
             }}
-            className={`flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors cursor-pointer ${
-              tab === 'master' ? 'text-slate-900 font-bold' : 'text-slate-500'
+            className="flex flex-col items-center justify-center min-h-[48px] rounded-xl text-emerald-700 hover:bg-emerald-50 active:scale-95 font-bold transition-all cursor-pointer"
+          >
+            <Printer className="w-5 h-5" />
+            <span className="text-[10px] tracking-tight mt-0.5">Map Soal</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openFullscreenScannerForExam(selectedExam, scanKelasFilter)}
+            className="flex flex-col items-center justify-center min-h-[48px] rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-bold shadow-sm transition-all cursor-pointer"
+          >
+            <ScanLine className="w-5 h-5" />
+            <span className="text-[10px] tracking-tight mt-0.5">Scan LJK</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTab('rekap')}
+            className={`flex flex-col items-center justify-center min-h-[48px] rounded-xl transition-all active:scale-95 cursor-pointer ${
+              tab === 'rekap'
+                ? 'bg-blue-50 text-blue-700 font-bold'
+                : 'text-slate-600'
             }`}
           >
-            <ShieldCheck className="w-5 h-5" />
-            <span className="text-[10px] tracking-tight mt-0.5">Master Data</span>
+            <BarChart3 className="w-5 h-5" />
+            <span className="text-[10px] tracking-tight mt-0.5">Rekap Nilai</span>
           </button>
-        )}
-      </nav>
+
+          {isAdminLoggedIn && (
+            <button
+              type="button"
+              onClick={() => {
+                setRoleMode('operator');
+                setTab('master');
+              }}
+              className={`flex flex-col items-center justify-center min-h-[48px] rounded-xl transition-all active:scale-95 cursor-pointer ${
+                tab === 'master'
+                  ? 'bg-slate-100 text-slate-900 font-bold'
+                  : 'text-slate-600'
+              }`}
+            >
+              <ShieldCheck className="w-5 h-5" />
+              <span className="text-[10px] tracking-tight mt-0.5">Master</span>
+            </button>
+          )}
+        </nav>
+      )}
 
       {/* FULLSCREEN SCANNER OVERLAY ALA EVALBEE (TERPISAH DARI NAVBAR & REKAP) */}
       {scannerFullscreenOpen && (

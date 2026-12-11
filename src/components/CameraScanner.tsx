@@ -1,8 +1,8 @@
 import React, { useRef, useState, useEffect, useCallback } from 'react';
 import {
+  ArrowLeft,
   Camera,
   Zap,
-  X,
   Upload,
   CheckCircle2,
   RotateCcw,
@@ -10,6 +10,7 @@ import {
   Sun,
   PauseCircle,
   SlidersHorizontal,
+  Loader2,
 } from 'lucide-react';
 import { Exam, Student } from '../lib/ljkGenerator';
 import { OPTIONS } from '../lib/ljkLayout';
@@ -70,12 +71,15 @@ export default function CameraScanner({
   const nativeCameraInputRef = useRef<HTMLInputElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const cooldownUntilRef = useRef<number>(0);
+  const capturingLockRef = useRef<boolean>(false);
+  const lastResultRef = useRef<ScanResult | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
 
   const [cameraOn, setCameraOn] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(true);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [lastResult, setLastResult] = useState<ScanResult | null>(null);
+  const [isProcessingCapture, setIsProcessingCapture] = useState(false);
   const [saving, setSaving] = useState(false);
 
   // Siswa yang langsung dikenali secara real-time saat kamera diarahkan ke LJK (sebelum jepret)
@@ -286,6 +290,46 @@ export default function CameraScanner({
     setCameraOn(false);
     setTorchOn(false);
   }, []);
+
+  const handleCloseAll = useCallback(() => {
+    capturingLockRef.current = false;
+    stopCamera();
+    onCloseScanner();
+  }, [onCloseScanner, stopCamera]);
+
+  useEffect(() => {
+    lastResultRef.current = lastResult;
+  }, [lastResult]);
+
+  // Dukungan tombol Back bawaan HP / gesture kembali agar tidak keluar aplikasi secara tidak sengaja
+  useEffect(() => {
+    try {
+      window.history.pushState({ evalscanScanner: true }, '');
+    } catch {
+      // Abaikan jika browser/iframe membatasi history API
+    }
+
+    const handlePopState = () => {
+      if (lastResultRef.current) {
+        cooldownUntilRef.current = performance.now() + 1200;
+        setLastResult(null);
+        setEditingQuestionNo(null);
+        setAutoSavePaused(false);
+        try {
+          window.history.pushState({ evalscanScanner: true }, '');
+        } catch {
+          // Abaikan
+        }
+      } else {
+        handleCloseAll();
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [handleCloseAll]);
 
   const startCamera = useCallback(async () => {
     setCameraError(null);
@@ -570,6 +614,7 @@ export default function CameraScanner({
   );
 
   const handleCapture = useCallback(() => {
+    if (capturingLockRef.current) return;
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
@@ -578,6 +623,9 @@ export default function CameraScanner({
       nativeCameraInputRef.current?.click();
       return;
     }
+
+    capturingLockRef.current = true;
+    setIsProcessingCapture(true);
 
     const vw = video.videoWidth;
     const vh = video.videoHeight;
@@ -593,76 +641,89 @@ export default function CameraScanner({
     const startX = (vw - cropW) / 2;
     const startY = (vh - cropH) / 2;
 
-    // 1. Baca QR langsung pada resolusi asli kamera (sebelum diperkecil ke 1050x742) agar nama siswa 100% terdeteksi otomatis
-    let freshLiveQr =
-      liveQrCacheRef.current && performance.now() - liveQrCacheRef.current.timestamp < 3500
+    // Salin frame kamera secara cepat ke kanvas 1400x990 terlebih dahulu agar UI tetap responsif
+    canvas.width = 1400;
+    canvas.height = 990;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      capturingLockRef.current = false;
+      setIsProcessingCapture(false);
+      return;
+    }
+    ctx.drawImage(video, startX, startY, cropW, cropH, 0, 0, canvas.width, canvas.height);
+    saveRawCanvasBackup(canvas);
+    triggerScanFeedback();
+
+    const cachedLiveQr =
+      liveQrCacheRef.current && performance.now() - liveQrCacheRef.current.timestamp < 4000
         ? liveQrCacheRef.current.payload
         : null;
 
-    if (!freshLiveQr) {
-      freshLiveQr = decodeQrFromHighResSource(
-        video,
-        startX,
-        startY,
-        cropW,
-        cropH,
-        qrProbeCanvasRef.current || undefined
-      );
-    }
+    // Beri jeda 24ms agar indikator "Memproses LJK..." langsung tampil di HP sebelum pemrosesan OMR berat dimulai
+    window.setTimeout(() => {
+      try {
+        let freshLiveQr = cachedLiveQr;
+        if (!freshLiveQr) {
+          freshLiveQr = decodeQrFromHighResSource(
+            canvas,
+            0,
+            0,
+            canvas.width,
+            canvas.height,
+            qrProbeCanvasRef.current || undefined
+          );
+        }
 
-    canvas.width = 1400;
-    canvas.height = 990;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-    ctx.drawImage(video, startX, startY, cropW, cropH, 0, 0, canvas.width, canvas.height);
+        const result = processCameraFrame(canvas, exam, students, sensitivity, exams, freshLiveQr);
+        setEditingQuestionNo(null);
+        setShowManualIdentityEdit(false);
+        setAutoSavePaused(false);
+        const applied = applyClassAndStudentOverride(result);
+        setLastResult(applied);
 
-    saveRawCanvasBackup(canvas);
-
-    const result = processCameraFrame(canvas, exam, students, sensitivity, exams, freshLiveQr);
-    triggerScanFeedback();
-    setEditingQuestionNo(null);
-    setShowManualIdentityEdit(false);
-    setAutoSavePaused(false);
-    const applied = applyClassAndStudentOverride(result);
-    setLastResult(applied);
-
-    // Fallback asinkron via Hardware BarcodeDetector jika pada frame tadi QR belum terbaca oleh jsQR
-    if (!applied.qrRead && nativeBarcodeDetectorRef.current) {
-      nativeBarcodeDetectorRef.current
-        .detect(video)
-        .then((codes) => {
-          for (const c of codes) {
-            const parsed = parseQrIdentityJson(c.rawValue);
-            if (parsed) {
-              const resolved = resolveStudentFromQrPayload(
-                parsed,
-                students,
-                preferredDefaultKelas
-              );
-              if (resolved) {
-                setOverrideKelas(resolved.kelas);
-                setOverridePresensi(resolved.presensi.padStart(2, '0'));
-                setOverrideNama(resolved.nama);
-                if (parsed.mpl) setOverrideMapel(parsed.mpl);
-                setLastResult((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        qrRead: true,
-                        studentId: resolved.id,
-                        presensi: resolved.presensi.padStart(2, '0'),
-                        nama: resolved.nama,
-                        kelas: resolved.kelas,
-                        mapel: parsed.mpl || prev.mapel,
-                      }
-                    : prev
-                );
+        // Fallback asinkron via Hardware BarcodeDetector jika QR belum terbaca oleh jsQR
+        if (!applied.qrRead && nativeBarcodeDetectorRef.current && rawFrameBackupRef.current) {
+          nativeBarcodeDetectorRef.current
+            .detect(rawFrameBackupRef.current)
+            .then((codes) => {
+              for (const c of codes) {
+                const parsed = parseQrIdentityJson(c.rawValue);
+                if (parsed) {
+                  const resolved = resolveStudentFromQrPayload(
+                    parsed,
+                    students,
+                    preferredDefaultKelas
+                  );
+                  if (resolved) {
+                    setOverrideKelas(resolved.kelas);
+                    setOverridePresensi(resolved.presensi.padStart(2, '0'));
+                    setOverrideNama(resolved.nama);
+                    if (parsed.mpl) setOverrideMapel(parsed.mpl);
+                    setLastResult((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            qrRead: true,
+                            studentId: resolved.id,
+                            presensi: resolved.presensi.padStart(2, '0'),
+                            nama: resolved.nama,
+                            kelas: resolved.kelas,
+                            mapel: parsed.mpl || prev.mapel,
+                          }
+                        : prev
+                    );
+                  }
+                  break;
+                }
               }
-              break;
-            }
-          }
-        })
-        .catch(() => {});
-    }
+            })
+            .catch(() => {});
+        }
+      } finally {
+        capturingLockRef.current = false;
+        setIsProcessingCapture(false);
+      }
+    }, 24);
   }, [
     applyClassAndStudentOverride,
     cameraOn,
@@ -743,14 +804,15 @@ export default function CameraScanner({
     return () => window.clearTimeout(t);
   }, [recentSavedToast]);
 
-  // Loop Real-Time Super Cepat (85ms): Deteksi 4 Sudut Anchor + Pre-Dekode QR Identitas Siswa Langsung dari Video
+  // Loop Non-Blocking Ramah HP (interval 190ms): Selalu melepas main thread agar semua tombol klik responsif 0-lag!
   useEffect(() => {
-    if (!cameraOn || lastResult) return;
+    if (!cameraOn || lastResult || isProcessingCapture) return;
 
-    let animId = 0;
-    let lastCheck = 0;
+    let cancelled = false;
+    let timerId = 0;
     let lastQrCheck = 0;
     let consecutiveReady = 0;
+    let consecutiveQrWith3Corners = 0;
     let barcodeBusy = false;
 
     const updateLiveQrIdentity = (payload: QrIdentityPayload) => {
@@ -776,155 +838,171 @@ export default function CameraScanner({
       }
     };
 
-    const loop = (timestamp: number) => {
-      if (timestamp - lastCheck >= 85) {
-        lastCheck = timestamp;
-        const video = videoRef.current;
-        const probe = probeCanvasRef.current;
-        if (video && probe && video.readyState >= 2 && video.videoWidth > 0) {
-          const vw = video.videoWidth;
-          const vh = video.videoHeight;
-          const targetRatio = 210 / 148.5;
-          let cropW = vw;
-          let cropH = vw / targetRatio;
-          if (cropH > vh) {
-            cropH = vh;
-            cropW = vh * targetRatio;
-          }
-          const sx = (vw - cropW) / 2;
-          const sy = (vh - cropH) / 2;
+    const tick = () => {
+      if (cancelled || capturingLockRef.current) return;
 
-          // 1. Pre-dekode QR Siswa dari kuadran kanan-atas video tiap 160ms agar nama siswa langsung muncul
-          if (timestamp - lastQrCheck >= 160) {
-            lastQrCheck = timestamp;
-            if (nativeBarcodeDetectorRef.current && !barcodeBusy) {
-              barcodeBusy = true;
-              nativeBarcodeDetectorRef.current
-                .detect(video)
-                .then((codes) => {
-                  for (const c of codes) {
-                    const parsed = parseQrIdentityJson(c.rawValue);
-                    if (parsed) {
-                      updateLiveQrIdentity(parsed);
-                      break;
-                    }
+      const now = performance.now();
+      const video = videoRef.current;
+      const probe = probeCanvasRef.current;
+
+      if (video && probe && video.readyState >= 2 && video.videoWidth > 0) {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const targetRatio = 210 / 148.5;
+        let cropW = vw;
+        let cropH = vw / targetRatio;
+        if (cropH > vh) {
+          cropH = vh;
+          cropW = vh * targetRatio;
+        }
+        const sx = (vw - cropW) / 2;
+        const sy = (vh - cropH) / 2;
+
+        // 1. Pre-dekode QR Siswa ringan (< 8ms) tiap 550ms agar UI HP tetap mulus 60fps
+        if (now - lastQrCheck >= 550) {
+          lastQrCheck = now;
+          if (nativeBarcodeDetectorRef.current && !barcodeBusy) {
+            barcodeBusy = true;
+            nativeBarcodeDetectorRef.current
+              .detect(video)
+              .then((codes) => {
+                for (const c of codes) {
+                  const parsed = parseQrIdentityJson(c.rawValue);
+                  if (parsed) {
+                    updateLiveQrIdentity(parsed);
+                    break;
                   }
-                })
-                .catch(() => {})
-                .finally(() => {
-                  barcodeBusy = false;
-                });
-            }
-            if (qrProbeCanvasRef.current) {
-              const liveQr = probeLiveQrFromVideo(
-                video,
-                sx,
-                sy,
-                cropW,
-                cropH,
-                qrProbeCanvasRef.current
-              );
-              if (liveQr) {
-                updateLiveQrIdentity(liveQr);
-              }
-            }
-          }
-
-          // Bersihkan badge siswa live jika sudah > 2.5 detik tidak terlihat di kamera
-          if (
-            liveQrCacheRef.current &&
-            timestamp - liveQrCacheRef.current.timestamp > 2500
-          ) {
-            liveQrCacheRef.current = null;
-            setLiveRecognizedStudent(null);
-          }
-
-          // 2. Deteksi 4 sudut anchor LJK
-          probe.width = 420;
-          probe.height = 297;
-          const pCtx = probe.getContext('2d', { willReadFrequently: true });
-          if (pCtx) {
-            pCtx.drawImage(video, sx, sy, cropW, cropH, 0, 0, probe.width, probe.height);
-            const detection = probeLiveFrame(pCtx, probe.width, probe.height);
-            const inCooldown = timestamp < cooldownUntilRef.current;
-            let hasFreshLiveQr = Boolean(
-              liveQrCacheRef.current && timestamp - liveQrCacheRef.current.timestamp < 2200
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                barcodeBusy = false;
+              });
+          } else if (qrProbeCanvasRef.current) {
+            const liveQr = probeLiveQrFromVideo(
+              video,
+              sx,
+              sy,
+              cropW,
+              cropH,
+              qrProbeCanvasRef.current
             );
-
-            // Jika ke-4 sudut LJK sudah terkunci tetapi QR siswa belum masuk cache, langsung pindai QR resolusi penuh saat ini juga!
-            if (detection.readyToCapture && !hasFreshLiveQr && qrProbeCanvasRef.current) {
-              const instantQr = probeLiveQrFromVideo(
-                video,
-                sx,
-                sy,
-                cropW,
-                cropH,
-                qrProbeCanvasRef.current
-              );
-              if (instantQr) {
-                updateLiveQrIdentity(instantQr);
-                hasFreshLiveQr = true;
-              }
-            }
-
-            if (detection.readyToCapture && !inCooldown) {
-              consecutiveReady += 1;
-            } else {
-              consecutiveReady = 0;
-            }
-
-            const nextCornerState = {
-              tl: Boolean(detection.corners.tl),
-              tr: Boolean(detection.corners.tr),
-              bl: Boolean(detection.corners.bl),
-              br: Boolean(detection.corners.br),
-              allLocked: Boolean(detection.readyToCapture),
-              qrDetected: Boolean(detection.qrDetected || hasFreshLiveQr),
-              lockedCount: detection.lockedCount,
-            };
-
-            setCornerStatus((prev) =>
-              prev.tl === nextCornerState.tl &&
-              prev.tr === nextCornerState.tr &&
-              prev.bl === nextCornerState.bl &&
-              prev.br === nextCornerState.br &&
-              prev.allLocked === nextCornerState.allLocked &&
-              prev.qrDetected === nextCornerState.qrDetected &&
-              prev.lockedCount === nextCornerState.lockedCount
-                ? prev
-                : nextCornerState
-            );
-
-            // Jepret instan pada frame ke-1 begitu QR nama siswa + 4 sudut terkunci!
-            // Jika kamera masih autofokus mencari QR, beri waktu hingga 6 frame (~500ms) agar nama siswa otomatis terbaca dulu.
-            const requiredFrames = hasFreshLiveQr ? 1 : 6;
-            if (autoCaptureEnabled && !inCooldown && consecutiveReady >= requiredFrames) {
-              consecutiveReady = 0;
-              handleCapture();
-              return;
+            if (liveQr) {
+              updateLiveQrIdentity(liveQr);
             }
           }
         }
+
+        // Bersihkan badge siswa live jika sudah > 3 detik tidak terlihat di kamera
+        if (
+          liveQrCacheRef.current &&
+          now - liveQrCacheRef.current.timestamp > 3000
+        ) {
+          liveQrCacheRef.current = null;
+          setLiveRecognizedStudent(null);
+        }
+
+        // 2. Deteksi 4 sudut anchor LJK ringan pada 320x226 (~3ms)
+        probe.width = 320;
+        probe.height = 226;
+        const pCtx = probe.getContext('2d', { willReadFrequently: true });
+        if (pCtx) {
+          pCtx.drawImage(video, sx, sy, cropW, cropH, 0, 0, probe.width, probe.height);
+          const detection = probeLiveFrame(pCtx, probe.width, probe.height);
+          const inCooldown = now < cooldownUntilRef.current;
+          const hasFreshLiveQr = Boolean(
+            liveQrCacheRef.current && now - liveQrCacheRef.current.timestamp < 2800
+          );
+
+          if (detection.readyToCapture && !inCooldown) {
+            consecutiveReady += 1;
+          } else {
+            consecutiveReady = 0;
+          }
+
+          if (hasFreshLiveQr && detection.lockedCount >= 3 && !inCooldown) {
+            consecutiveQrWith3Corners += 1;
+          } else {
+            consecutiveQrWith3Corners = 0;
+          }
+
+          const nextCornerState = {
+            tl: Boolean(detection.corners.tl),
+            tr: Boolean(detection.corners.tr),
+            bl: Boolean(detection.corners.bl),
+            br: Boolean(detection.corners.br),
+            allLocked: Boolean(detection.readyToCapture),
+            qrDetected: Boolean(detection.qrDetected || hasFreshLiveQr),
+            lockedCount: detection.lockedCount,
+          };
+
+          setCornerStatus((prev) =>
+            prev.tl === nextCornerState.tl &&
+            prev.tr === nextCornerState.tr &&
+            prev.bl === nextCornerState.bl &&
+            prev.br === nextCornerState.br &&
+            prev.allLocked === nextCornerState.allLocked &&
+            prev.qrDetected === nextCornerState.qrDetected &&
+            prev.lockedCount === nextCornerState.lockedCount
+              ? prev
+              : nextCornerState
+          );
+
+          // Pemindaian otomatis cepat & anti-macet:
+          // - 4 sudut terkunci + QR terbaca -> langsung jepret (1 tick ~190ms)
+          // - 4 sudut terkunci stabil -> jepret pada 2 tick (~380ms)
+          // - QR terbaca + minimal 3 sudut terlihat stabil -> jepret pada 5 tick (~950ms)
+          const requiredReadyTicks = hasFreshLiveQr ? 1 : 2;
+          if (
+            autoCaptureEnabled &&
+            !inCooldown &&
+            (consecutiveReady >= requiredReadyTicks || consecutiveQrWith3Corners >= 5)
+          ) {
+            consecutiveReady = 0;
+            consecutiveQrWith3Corners = 0;
+            handleCapture();
+            return;
+          }
+        }
       }
-      animId = requestAnimationFrame(loop);
+
+      if (!cancelled) {
+        timerId = window.setTimeout(tick, 190);
+      }
     };
 
-    animId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(animId);
-  }, [autoCaptureEnabled, cameraOn, handleCapture, lastResult, preferredDefaultKelas, students]);
+    timerId = window.setTimeout(tick, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [
+    autoCaptureEnabled,
+    cameraOn,
+    handleCapture,
+    isProcessingCapture,
+    lastResult,
+    preferredDefaultKelas,
+    students,
+  ]);
 
   async function handleImageUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     const canvas = canvasRef.current;
     if (!file || !canvas) return;
 
+    setIsProcessingCapture(true);
     const imgUrl = URL.createObjectURL(file);
-    const img = new Image();
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject();
-      img.src = imgUrl;
-    });
+    try {
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Gagal memuat gambar'));
+        img.src = imgUrl;
+      });
+
+      // Beri jeda 24ms agar indikator "Memproses LJK..." langsung muncul di HP
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 24));
 
     // 1. Deteksi QR Identitas Siswa pada resolusi foto asli (sebelum downscale) via BarcodeDetector & High-Res Crop
     let nativePhotoQr: QrIdentityPayload | null = null;
@@ -1022,19 +1100,21 @@ export default function CameraScanner({
       }
     }
 
-    URL.revokeObjectURL(imgUrl);
-
-    if (bestResult) {
-      if (bestRawCanvas) {
-        rawFrameBackupRef.current = bestRawCanvas;
+      if (bestResult) {
+        if (bestRawCanvas) {
+          rawFrameBackupRef.current = bestRawCanvas;
+        }
+        triggerScanFeedback();
+        setEditingQuestionNo(null);
+        setShowManualIdentityEdit(false);
+        setAutoSavePaused(false);
+        setLastResult(applyClassAndStudentOverride(bestResult));
       }
-      triggerScanFeedback();
-      setEditingQuestionNo(null);
-      setShowManualIdentityEdit(false);
-      setAutoSavePaused(false);
-      setLastResult(applyClassAndStudentOverride(bestResult));
+    } finally {
+      URL.revokeObjectURL(imgUrl);
+      setIsProcessingCapture(false);
+      e.target.value = '';
     }
-    e.target.value = '';
   }
 
   // Tap-to-correct: Guru mengetuk nomor soal lalu memilih opsi A/B/C/D/E atau Kosong (-)
@@ -1077,7 +1157,7 @@ export default function CameraScanner({
     (lastResult?.examId && exams.find((e) => e.id === lastResult.examId)) || exam;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950 text-white flex flex-col overflow-hidden select-none">
+    <div className="fixed inset-0 z-50 bg-slate-950 text-white flex flex-col overflow-hidden touch-manipulation">
       {/* Input Kamera Sistem HP Tersembunyi */}
       <input
         ref={nativeCameraInputRef}
@@ -1088,14 +1168,64 @@ export default function CameraScanner({
         className="hidden"
       />
 
-      {/* Compact Mobile Top Bar: Pilih Mapel/Ujian, Kelas, Sensitivitas, Auto-Jepret & Tutup */}
-      <div className="bg-slate-900/95 border-b border-slate-800 px-2.5 py-2 flex items-center justify-between gap-1.5 shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0">
+      {/* Baris 1: Header Ramah HP dengan Tombol Kembali Besar + Auto-Scan Toggle + Flash */}
+      <div className="bg-slate-900 border-b border-slate-800 px-3 py-2 flex items-center justify-between gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={handleCloseAll}
+          className="px-3 py-2 bg-slate-800 hover:bg-slate-700 active:scale-95 border border-slate-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer min-h-[44px] shrink-0"
+          aria-label="Kembali ke halaman utama"
+        >
+          <ArrowLeft className="w-4 h-4 shrink-0" />
+          <span>Kembali</span>
+        </button>
+
+        <div className="min-w-0 flex-1 text-center px-1">
+          <p className="text-xs font-bold text-white truncate">{exam.mapel}</p>
+          <p className="text-[10px] text-slate-400 font-mono tabular-nums truncate">
+            {currentKelasLabel} · {classResults.length} LJK
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setAutoCaptureEnabled((prev) => !prev)}
+            className={`px-2.5 py-2 rounded-xl text-[11px] font-bold transition-all active:scale-95 cursor-pointer whitespace-nowrap min-h-[44px] border ${
+              autoCaptureEnabled
+                ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
+                : 'bg-slate-800 border-slate-700 text-slate-300'
+            }`}
+            title="Otomatis Jepret saat LJK Terdeteksi"
+          >
+            {autoCaptureEnabled ? 'Auto: ON' : 'Auto: OFF'}
+          </button>
+
+          {torchSupported && (
+            <button
+              type="button"
+              onClick={toggleTorch}
+              className={`p-2 rounded-xl border transition-all active:scale-95 cursor-pointer min-h-[44px] min-w-[44px] flex items-center justify-center ${
+                torchOn
+                  ? 'bg-amber-500 border-amber-400 text-slate-950'
+                  : 'bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+              title="Lampu Flash"
+            >
+              <Sun className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Baris 2: Pengaturan Cepat Mapel, Kelas & Sensitivitas (Rapi & Mudah Disentuh di HP) */}
+      <div className="bg-slate-900/90 border-b border-slate-800/90 px-3 py-1.5 grid grid-cols-12 gap-1.5 shrink-0">
+        <div className="col-span-5 min-w-0">
           {exams.length > 1 && onSelectExamId ? (
             <select
               value={exam.id}
               onChange={(e) => onSelectExamId(e.target.value)}
-              className="bg-slate-800 border border-slate-700 text-white rounded-lg px-2 py-1 text-xs font-bold cursor-pointer max-w-[125px] sm:max-w-[190px] truncate min-h-[34px]"
+              className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-2 py-1.5 text-xs font-semibold cursor-pointer min-h-[40px] truncate"
             >
               {exams.map((ex) => (
                 <option key={ex.id} value={ex.id}>
@@ -1104,21 +1234,22 @@ export default function CameraScanner({
               ))}
             </select>
           ) : (
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-white truncate">{exam.mapel}</p>
-              <p className="text-[10px] text-slate-400 font-mono tabular-nums truncate">
-                {exam.jumlahSoal} Soal · {classResults.length} LJK
-              </p>
+            <div className="w-full bg-slate-800/70 border border-slate-700/70 rounded-lg px-2.5 py-1.5 min-h-[40px] flex items-center">
+              <span className="text-xs font-semibold text-slate-200 truncate">
+                {exam.mapel} ({exam.jumlahSoal} soal)
+              </span>
             </div>
           )}
+        </div>
 
+        <div className="col-span-4 min-w-0">
           <select
             value={currentKelasLabel}
             onChange={(e) => {
               onChangeActiveKelas(e.target.value);
               setOverrideKelas(e.target.value);
             }}
-            className="bg-slate-800 border border-slate-700 text-white rounded-lg px-2 py-1 text-xs font-semibold cursor-pointer shrink-0 max-w-[115px] sm:max-w-[160px] truncate min-h-[34px]"
+            className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-2 py-1.5 text-xs font-semibold cursor-pointer min-h-[40px] truncate"
           >
             {mergedClassOptions.map((kls) => (
               <option key={kls} value={kls}>
@@ -1128,57 +1259,17 @@ export default function CameraScanner({
           </select>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="col-span-3 min-w-0">
           <select
             value={sensitivity}
             onChange={(e) => setSensitivity(e.target.value as OmrSensitivity)}
-            className="bg-emerald-950/80 border border-emerald-600/60 text-emerald-300 rounded-lg px-1.5 py-1 text-[10px] font-bold cursor-pointer min-h-[34px]"
+            className="w-full bg-emerald-950/90 border border-emerald-600/60 text-emerald-300 rounded-lg px-1.5 py-1.5 text-[11px] font-bold cursor-pointer min-h-[40px]"
             title="Sensitivitas Deteksi Jawaban Siswa"
           >
-            <option value="sangat_peka">Peka: Tinggi+</option>
-            <option value="tinggi">Peka: Tinggi</option>
-            <option value="normal">Peka: Normal</option>
+            <option value="sangat_peka">Peka++</option>
+            <option value="tinggi">Tinggi</option>
+            <option value="normal">Normal</option>
           </select>
-
-          <button
-            type="button"
-            onClick={() => setAutoCaptureEnabled((prev) => !prev)}
-            className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-colors cursor-pointer whitespace-nowrap min-h-[34px] ${
-              autoCaptureEnabled
-                ? 'bg-emerald-600/25 border border-emerald-500/60 text-emerald-300'
-                : 'bg-slate-800 border border-slate-700 text-slate-400'
-            }`}
-            title="Otomatis Jepret saat LJK Terdeteksi"
-          >
-            {autoCaptureEnabled ? 'Auto-Jepret' : 'Manual'}
-          </button>
-
-          {torchSupported && (
-            <button
-              type="button"
-              onClick={toggleTorch}
-              className={`p-1.5 rounded-lg border transition-colors cursor-pointer min-h-[34px] min-w-[34px] flex items-center justify-center ${
-                torchOn
-                  ? 'bg-amber-500 border-amber-400 text-slate-950'
-                  : 'bg-slate-800 border-slate-700 text-slate-300'
-              }`}
-              title="Lampu Flash"
-            >
-              <Sun className="w-4 h-4" />
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              stopCamera();
-              onCloseScanner();
-            }}
-            className="p-1.5 bg-slate-800 hover:bg-red-600 border border-slate-700 text-slate-200 hover:text-white rounded-lg transition-colors cursor-pointer min-h-[34px] min-w-[34px] flex items-center justify-center"
-            title="Tutup Kamera"
-          >
-            <X className="w-4 h-4" />
-          </button>
         </div>
       </div>
 
@@ -1198,7 +1289,7 @@ export default function CameraScanner({
       )}
 
       {/* Main Camera Viewport */}
-      <div className="flex-1 relative flex flex-col items-center justify-center p-2.5 sm:p-5 overflow-hidden">
+      <div className="flex-1 relative flex flex-col items-center justify-center p-3 sm:p-5 overflow-hidden">
         <div className="relative w-full max-w-2xl aspect-[210/148.5] bg-slate-900 rounded-2xl overflow-hidden border border-slate-800 flex items-center justify-center">
           <video
             ref={videoRef}
@@ -1216,7 +1307,17 @@ export default function CameraScanner({
             }`}
           />
 
-          {cameraOn && (
+          {/* Overlay Indikator Sedang Memproses LJK */}
+          {isProcessingCapture && (
+            <div className="absolute inset-0 z-20 bg-slate-950/75 flex flex-col items-center justify-center gap-2">
+              <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
+              <p className="text-xs font-bold text-white">
+                Membaca QR Identitas &amp; Jawaban LJK...
+              </p>
+            </div>
+          )}
+
+          {cameraOn && !isProcessingCapture && (
             <div
               className={`pointer-events-none absolute inset-2.5 sm:inset-4 rounded-xl border-2 transition-colors ${
                 cornerStatus.allLocked
@@ -1227,22 +1328,22 @@ export default function CameraScanner({
               }`}
             >
               <div
-                className={`absolute -top-1 -left-1 w-7 h-7 sm:w-9 sm:h-9 border-t-4 border-l-4 transition-colors ${
+                className={`absolute -top-1 -left-1 w-8 h-8 sm:w-9 sm:h-9 border-t-4 border-l-4 transition-colors ${
                   cornerStatus.tl ? 'border-emerald-400' : 'border-red-500/85'
                 }`}
               />
               <div
-                className={`absolute -top-1 -right-1 w-7 h-7 sm:w-9 sm:h-9 border-t-4 border-r-4 transition-colors ${
+                className={`absolute -top-1 -right-1 w-8 h-8 sm:w-9 sm:h-9 border-t-4 border-r-4 transition-colors ${
                   cornerStatus.tr ? 'border-emerald-400' : 'border-red-500/85'
                 }`}
               />
               <div
-                className={`absolute -bottom-1 -left-1 w-7 h-7 sm:w-9 sm:h-9 border-b-4 border-l-4 transition-colors ${
+                className={`absolute -bottom-1 -left-1 w-8 h-8 sm:w-9 sm:h-9 border-b-4 border-l-4 transition-colors ${
                   cornerStatus.bl ? 'border-emerald-400' : 'border-red-500/85'
                 }`}
               />
               <div
-                className={`absolute -bottom-1 -right-1 w-7 h-7 sm:w-9 sm:h-9 border-b-4 border-r-4 transition-colors ${
+                className={`absolute -bottom-1 -right-1 w-8 h-8 sm:w-9 sm:h-9 border-b-4 border-r-4 transition-colors ${
                   cornerStatus.br ? 'border-emerald-400' : 'border-red-500/85'
                 }`}
               />
@@ -1252,8 +1353,7 @@ export default function CameraScanner({
                   <div className="px-3 py-1 rounded-lg bg-emerald-600/95 border border-emerald-300/60 text-white text-[11px] font-bold shadow-md flex items-center gap-1.5 max-w-full truncate">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-200" />
                     <span className="truncate">
-                      Siswa Dikenali: No.{liveRecognizedStudent.presensi}{' '}
-                      {liveRecognizedStudent.nama} ({liveRecognizedStudent.kelas})
+                      No.{liveRecognizedStudent.presensi} {liveRecognizedStudent.nama} ({liveRecognizedStudent.kelas})
                     </span>
                   </div>
                 </div>
@@ -1261,7 +1361,7 @@ export default function CameraScanner({
 
               <div className="absolute bottom-2 inset-x-2 flex items-center justify-center">
                 <div
-                  className={`px-3 py-1 rounded-lg text-[11px] font-semibold backdrop-blur-xs transition-colors text-center ${
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors text-center ${
                     cornerStatus.allLocked
                       ? 'bg-emerald-600/95 text-white'
                       : cornerStatus.lockedCount >= 2 || liveRecognizedStudent
@@ -1270,10 +1370,12 @@ export default function CameraScanner({
                   }`}
                 >
                   {cornerStatus.allLocked
-                    ? 'LJK Terkunci Otomatis · Memotret...'
+                    ? autoCaptureEnabled
+                      ? '4/4 Sudut Terkunci · Menyecan Otomatis...'
+                      : '4/4 Sudut Terkunci · Tekan Jepret Sekarang'
                     : cornerStatus.lockedCount > 0
-                    ? `Terdeteksi ${cornerStatus.lockedCount}/4 Sudut · Arahkan Kamera ke LJK`
-                    : 'Arahkan Kamera HP ke Lembar LJK (Otomatis Deteksi Nama & Jawaban)'}
+                    ? `Terkunci ${cornerStatus.lockedCount}/4 Sudut · Posisikan 4 kotak hitam di bingkai`
+                    : 'Arahkan Kamera ke LJK (atau tekan Jepret Manual di bawah)'}
                 </div>
               </div>
             </div>
@@ -1292,11 +1394,11 @@ export default function CameraScanner({
                   <span>{cameraError}</span>
                 </div>
               )}
-              <div className="flex flex-col gap-2 pt-1">
+              <div className="flex flex-col gap-2.5 pt-1">
                 <button
                   type="button"
                   onClick={() => nativeCameraInputRef.current?.click()}
-                  className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold text-xs inline-flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
+                  className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white rounded-xl font-bold text-xs inline-flex items-center justify-center gap-2 cursor-pointer min-h-[48px]"
                 >
                   <Camera className="w-4 h-4" />
                   Buka Kamera HP / Ambil Foto LJK
@@ -1304,7 +1406,7 @@ export default function CameraScanner({
                 <button
                   type="button"
                   onClick={startCamera}
-                  className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-semibold text-xs inline-flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
+                  className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-500 active:scale-95 text-white rounded-xl font-semibold text-xs inline-flex items-center justify-center gap-2 cursor-pointer min-h-[48px]"
                 >
                   <RotateCcw className="w-4 h-4" />
                   Coba Kamera Live Lagi
@@ -1313,31 +1415,44 @@ export default function CameraScanner({
             </div>
           )}
         </div>
+      </div>
 
-        {/* Bottom Thumb-Zone Action Bar di Bawah Kamera */}
-        {!lastResult && (
-          <div className="mt-3 w-full max-w-md flex items-center gap-2 px-1">
+      {/* Bottom Thumb-Zone Action Bar: Besar, Jelas, Mudah Dijangkau Ibu Jari HP */}
+      {!lastResult && (
+        <div className="bg-slate-900 border-t border-slate-800 px-3 pt-2.5 pb-4 shrink-0 space-y-2">
+          <button
+            type="button"
+            disabled={isProcessingCapture}
+            onClick={handleCapture}
+            className="w-full max-w-md mx-auto py-3.5 px-5 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60 text-white rounded-2xl font-bold text-sm inline-flex items-center justify-center gap-2 transition-all cursor-pointer min-h-[52px] shadow-lg shadow-emerald-950/40"
+          >
+            {isProcessingCapture ? (
+              <>
+                <Loader2 className="w-5 h-5 animate-spin shrink-0" />
+                <span>Memproses LJK...</span>
+              </>
+            ) : (
+              <>
+                <Zap className="w-5 h-5 shrink-0" />
+                <span>{cameraOn ? 'Jepret & Nilai Sekarang' : 'Buka Kamera HP'}</span>
+              </>
+            )}
+          </button>
+
+          <div className="w-full max-w-md mx-auto grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={handleCapture}
-              className="flex-1 py-3 px-4 bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white rounded-xl font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 transition-all cursor-pointer min-h-[46px]"
-            >
-              <Zap className="w-4 h-4 shrink-0" />
-              {cameraOn ? 'Jepret Sekarang' : 'Scan Kamera HP'}
-            </button>
-
-            <button
-              type="button"
+              disabled={isProcessingCapture}
               onClick={() => nativeCameraInputRef.current?.click()}
-              className="py-3 px-3.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors min-h-[46px] shrink-0"
+              className="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 active:scale-[0.98] border border-slate-700 text-white rounded-xl font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all min-h-[44px]"
             >
-              <Camera className="w-4 h-4 shrink-0" />
-              <span>Kamera Sistem</span>
+              <Camera className="w-4 h-4 shrink-0 text-blue-400" />
+              <span>Kamera Sistem HP</span>
             </button>
 
-            <label className="py-3 px-3.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors min-h-[46px] shrink-0">
-              <Upload className="w-4 h-4 shrink-0" />
-              <span>Galeri</span>
+            <label className="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 active:scale-[0.98] border border-slate-700 text-slate-100 rounded-xl font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all min-h-[44px]">
+              <Upload className="w-4 h-4 shrink-0 text-emerald-400" />
+              <span>Pilih dari Galeri</span>
               <input
                 type="file"
                 accept="image/*"
@@ -1346,16 +1461,31 @@ export default function CameraScanner({
               />
             </label>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Bottom Sheet Overlay Hasil Scan Instan + Verifikasi Nama, Nomor, Kelas & Nilai */}
       {lastResult && (
         <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="bg-white text-slate-900 w-full max-w-xl sm:rounded-2xl rounded-t-2xl border border-slate-200 max-h-[92vh] flex flex-col overflow-hidden">
-            {/* Header Skor & Identitas Siswa yang Terdeteksi */}
-            <div className="bg-slate-900 text-white px-4 py-3.5 flex items-center justify-between gap-3 shrink-0">
-              <div className="min-w-0 space-y-0.5">
+            {/* Header Skor & Identitas Siswa yang Terdeteksi + Tombol Kembali ke Kamera */}
+            <div className="bg-slate-900 text-white px-3.5 py-3 flex items-center justify-between gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  cooldownUntilRef.current = performance.now() + 1200;
+                  setLastResult(null);
+                  setEditingQuestionNo(null);
+                  setAutoSavePaused(false);
+                }}
+                className="p-2 bg-slate-800 hover:bg-slate-700 active:scale-95 border border-slate-700 text-white rounded-xl min-h-[44px] min-w-[44px] flex items-center justify-center shrink-0 cursor-pointer"
+                title="Kembali ke Kamera"
+                aria-label="Kembali ke Kamera"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+
+              <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="flex items-center gap-1.5 text-[11px] text-slate-300 flex-wrap">
                   <span className="font-semibold text-blue-300 truncate">
                     {overrideMapel || activeGradingExam.mapel}
@@ -1366,11 +1496,6 @@ export default function CameraScanner({
                   <span className="font-mono tabular-nums text-emerald-300 font-bold">
                     No.{overridePresensi}
                   </span>
-                  {lastResult.qrRead && (
-                    <span className="px-1.5 py-0.5 bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 rounded text-[9px] font-bold">
-                      QR Terbaca Otomatis
-                    </span>
-                  )}
                 </div>
                 <p className="font-bold text-sm sm:text-base truncate">
                   {overrideNama || lastResult.nama}

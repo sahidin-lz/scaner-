@@ -240,6 +240,74 @@ function sanitizeExamForCloud(ex: Exam, ownerId: string) {
   };
 }
 
+function normalizeExamMatchText(val?: string | null): string {
+  return (val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function doesResultMatchExam(
+  res: { examId?: string; mapel?: string; kelas?: string },
+  exam: Exam,
+  bundle?: { examId?: string; mapel?: string; kelas?: string }
+): boolean {
+  const examId = (exam.id || '').trim();
+  const resExamId = (res.examId || bundle?.examId || '').trim();
+  const exMapel = normalizeExamMatchText(exam.mapel);
+  const exKelas = normalizeExamMatchText(exam.kelas);
+  const targetMapel = normalizeExamMatchText(res.mapel || bundle?.mapel);
+  const targetKelas = normalizeExamMatchText(res.kelas || bundle?.kelas);
+
+  if (examId && resExamId && resExamId === examId) {
+    return true;
+  }
+  if (exMapel && targetMapel && targetMapel === exMapel) {
+    if (exKelas && targetKelas) {
+      return targetKelas === exKelas;
+    }
+    return true;
+  }
+  return false;
+}
+
+function findBestMatchingExamForResult(
+  res: ScanResult,
+  examList: Exam[]
+): Exam | null {
+  if (examList.length === 0) return null;
+  const targetMapel = normalizeExamMatchText(res.mapel);
+  const targetKelas = normalizeExamMatchText(res.kelas);
+
+  // 1. Cocokkan examId sekaligus kelas yang sama (paling akurat)
+  if (res.examId) {
+    const byIdAndKelas = examList.find(
+      (e) =>
+        e.id === res.examId &&
+        (!targetKelas || normalizeExamMatchText(e.kelas) === targetKelas)
+    );
+    if (byIdAndKelas) return byIdAndKelas;
+  }
+
+  // 2. Cocokkan pasangan (mapel + kelas) untuk menangani hasil scan dengan examId lama / beda format
+  if (targetMapel && targetKelas) {
+    const byMapelAndKelas = examList.find(
+      (e) =>
+        normalizeExamMatchText(e.mapel) === targetMapel &&
+        normalizeExamMatchText(e.kelas) === targetKelas
+    );
+    if (byMapelAndKelas) return byMapelAndKelas;
+  }
+
+  // 3. Fallback: cocokkan examId saja (untuk paket ujian lintas rombel)
+  if (res.examId) {
+    const byId = examList.find((e) => e.id === res.examId);
+    if (byId) return byId;
+  }
+
+  return null;
+}
+
 function loadCachedExams(): Exam[] {
   try {
     const raw = localStorage.getItem('evalscan_local_exams');
@@ -415,6 +483,7 @@ export default function App() {
   // Fullscreen Scanner Overlay (Terpisah dari navbar & halaman rekap)
   const [scannerFullscreenOpen, setScannerFullscreenOpen] = useState(false);
   const [mapIdentityModalTrigger, setMapIdentityModalTrigger] = useState(0);
+  const [batchLjkModalTrigger, setBatchLjkModalTrigger] = useState(0);
 
   // Modal Login Admin (sahidin30@gmail.com / 123456)
   const [showAdminLoginModal, setShowAdminLoginModal] = useState(false);
@@ -524,6 +593,7 @@ export default function App() {
   const resultBundlesRef = useRef<Map<string, ClassResultBundleDoc>>(loadCachedResultBundles());
   const previewImagesRef = useRef<Map<string, string>>(new Map());
   const pendingBundleIdsRef = useRef<Set<string>>(new Set());
+  const inFlightBundleIdsRef = useRef<Set<string>>(new Set());
   const flushTimerRef = useRef<number | null>(null);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
 
@@ -565,32 +635,116 @@ export default function App() {
     const dirtyIds = Array.from(pendingBundleIdsRef.current);
     if (dirtyIds.length === 0) return;
 
-    pendingBundleIdsRef.current.clear();
-    setPendingSyncCount(0);
+    for (const bId of dirtyIds) {
+      pendingBundleIdsRef.current.delete(bId);
+      inFlightBundleIdsRef.current.add(bId);
+    }
+    setPendingSyncCount(pendingBundleIdsRef.current.size);
 
     try {
-      const batch = writeBatch(db);
-      for (const bId of dirtyIds) {
-        const bundle = resultBundlesRef.current.get(bId);
-        if (bundle) {
-          batch.set(doc(db, 'class_results', bId), {
-            schoolId: SCHOOL_ID,
-            ownerId: activeOwnerId,
-            examId: bundle.examId,
-            kelas: bundle.kelas,
-            mapel: bundle.mapel,
-            hasilMap: bundle.hasilMap,
-            updatedAt: serverTimestamp(),
-          });
+      const CHUNK = 400;
+      for (let i = 0; i < dirtyIds.length; i += CHUNK) {
+        const chunkIds = dirtyIds.slice(i, i + CHUNK);
+        const batch = writeBatch(db);
+        let hasWrites = false;
+        for (const bId of chunkIds) {
+          const bundle = resultBundlesRef.current.get(bId);
+          if (bundle) {
+            batch.set(doc(db, 'class_results', bId), {
+              schoolId: SCHOOL_ID,
+              ownerId: activeOwnerId,
+              examId: bundle.examId,
+              kelas: bundle.kelas,
+              mapel: bundle.mapel,
+              hasilMap: bundle.hasilMap,
+              updatedAt: serverTimestamp(),
+            });
+            hasWrites = true;
+          }
+        }
+        if (hasWrites) {
+          await batch.commit();
         }
       }
-      batch.commit().catch((error) => {
-        handleFirestoreError(error, OperationType.WRITE, 'class_results');
-      });
     } catch (error) {
+      // Kembalikan ke antrean pending bila gagal agar snapshot lama dari server tidak menimpa nilai baru
+      for (const bId of dirtyIds) {
+        pendingBundleIdsRef.current.add(bId);
+      }
+      setPendingSyncCount(pendingBundleIdsRef.current.size);
       handleFirestoreError(error, OperationType.WRITE, 'class_results');
+    } finally {
+      for (const bId of dirtyIds) {
+        inFlightBundleIdsRef.current.delete(bId);
+      }
     }
   }, [activeOwnerId]);
+
+  // Hitung ulang seluruh nilai siswa yang terkait dengan paket ujian yang bobot/kuncinya berubah
+  // dan simpan permanen hasil hitung ulang ke localStorage & Cloud Firestore
+  const recalculateAndSyncResultsForExams = useCallback(
+    async (updatedExams: Exam[]): Promise<{ touchedBundles: number; recalculatedStudents: number }> => {
+      if (updatedExams.length === 0) {
+        return { touchedBundles: 0, recalculatedStudents: 0 };
+      }
+
+      let touchedBundles = 0;
+      let recalculatedStudents = 0;
+
+      for (const [bId, bundle] of resultBundlesRef.current.entries()) {
+        if (!bundle.hasilMap) continue;
+        let bundleModified = false;
+        const nextHasilMap: Record<string, StoredStudentResult> = {};
+
+        for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
+          const matchedExam = updatedExams.find((ex) =>
+            doesResultMatchExam(res, ex, bundle)
+          );
+          if (
+            matchedExam &&
+            res.detailJawaban &&
+            Object.keys(res.detailJawaban).length > 0
+          ) {
+            const recalc = recalculateResultWithManualAnswers(
+              { ...res, previewImage: '' },
+              res.detailJawaban,
+              matchedExam
+            );
+            const { previewImage: _omit, ...stored } = recalc;
+            void _omit;
+            nextHasilMap[pKey] = {
+              ...stored,
+              // Pertahankan examId bundel jika lintas kelas, namun pakai examId baru jika kelasnya sama
+              examId:
+                normalizeExamMatchText(res.kelas || bundle.kelas) ===
+                normalizeExamMatchText(matchedExam.kelas)
+                  ? matchedExam.id
+                  : res.examId || matchedExam.id,
+            };
+            bundleModified = true;
+            recalculatedStudents++;
+          } else {
+            nextHasilMap[pKey] = res;
+          }
+        }
+
+        if (bundleModified) {
+          bundle.hasilMap = nextHasilMap;
+          pendingBundleIdsRef.current.add(bId);
+          touchedBundles++;
+        }
+      }
+
+      if (touchedBundles > 0) {
+        rebuildResultsFromBundles();
+        setPendingSyncCount(pendingBundleIdsRef.current.size);
+        await flushPendingResultBundles();
+      }
+
+      return { touchedBundles, recalculatedStudents };
+    },
+    [rebuildResultsFromBundles, flushPendingResultBundles]
+  );
 
   // Pastikan antrean tersimpan otomatis saat berpindah tab atau menutup scanner
   useEffect(() => {
@@ -684,8 +838,13 @@ export default function App() {
         return next;
       });
       setSelectedExamId(normalizedList[0].id);
+      const { recalculatedStudents } = await recalculateAndSyncResultsForExams(normalizedList);
       showNotification(
-        `Berhasil memulihkan ${normalizedList.length} paket ujian ke Cloud Firebase & semua perangkat!`
+        `Berhasil memulihkan ${normalizedList.length} paket ujian ke Cloud Firebase & semua perangkat${
+          recalculatedStudents > 0
+            ? ` (${recalculatedStudents} nilai siswa otomatis menyesuaikan bobot)!`
+            : '!'
+        }`
       );
     } catch {
       showNotification('Gagal membaca file backup (.json). Pastikan format file benar.', 'warning');
@@ -1183,8 +1342,11 @@ export default function App() {
           } else {
             const serverBundle = change.doc.data() as ClassResultBundleDoc;
             const localBundle = resultBundlesRef.current.get(change.doc.id);
+            const hasLocalUncommitted =
+              pendingBundleIdsRef.current.has(change.doc.id) ||
+              inFlightBundleIdsRef.current.has(change.doc.id);
             const mergedHasilMap =
-              pendingBundleIdsRef.current.has(change.doc.id) && localBundle
+              hasLocalUncommitted && localBundle
                 ? { ...(serverBundle.hasilMap || {}), ...localBundle.hasilMap }
                 : serverBundle.hasilMap || {};
             resultBundlesRef.current.set(change.doc.id, {
@@ -1823,7 +1985,6 @@ export default function App() {
 
       const createdExams: Exam[] = [];
       const createdIds = new Set<string>();
-      let touchedBundles = false;
       const examBatch = writeBatch(db);
 
       for (const targetKelas of targetClasses) {
@@ -1851,25 +2012,6 @@ export default function App() {
         createdIds.add(cleanId);
         pendingCloudExamsRef.current.set(cleanId, newExamObj);
         explicitlyDeletedExamIdsRef.current.delete(cleanId);
-
-        for (const [bId, bundle] of resultBundlesRef.current.entries()) {
-          if (bundle.examId === cleanId && bundle.hasilMap) {
-            const nextHasilMap: Record<string, StoredStudentResult> = {};
-            for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
-              const recalc = recalculateResultWithManualAnswers(
-                { ...res, previewImage: '' },
-                res.detailJawaban || {},
-                newExamObj
-              );
-              const { previewImage: _omit, ...stored } = recalc;
-              void _omit;
-              nextHasilMap[pKey] = stored;
-            }
-            bundle.hasilMap = nextHasilMap;
-            pendingBundleIdsRef.current.add(bId);
-            touchedBundles = true;
-          }
-        }
 
         examBatch.set(doc(db, 'exams', cleanId), payload);
       }
@@ -1906,10 +2048,7 @@ export default function App() {
       setIsCustomGuruKelas(false);
       setCustomGuruKelasText('');
 
-      if (touchedBundles) {
-        rebuildResultsFromBundles();
-        flushPendingResultBundles();
-      }
+      const { recalculatedStudents } = await recalculateAndSyncResultsForExams(createdExams);
 
       try {
         await examBatch.commit();
@@ -1924,10 +2063,14 @@ export default function App() {
       const totalMaxWeight = Number(
         allKeyItems.reduce((sum, k) => sum + (k.weight || 0), 0).toFixed(1)
       );
+      const recalcSuffix =
+        recalculatedStudents > 0
+          ? ` · ${recalculatedStudents} nilai siswa otomatis menyesuaikan!`
+          : '!';
       showNotification(
         targetClasses.length > 1
-          ? `Kunci jawaban LJK ${cleanMapel} otomatis dibuat untuk ${targetClasses.length} kelas sekaligus (${targetClasses.join(', ')}) · Total Skor ${totalMaxWeight}%!`
-          : `Kunci jawaban LJK ${cleanMapel} (${targetClasses[0]} · ${total - uploadedPgkCount} PG Biasa + ${uploadedPgkCount} PG Kompleks · Total Skor ${totalMaxWeight}%) tersimpan!`
+          ? `Kunci jawaban LJK ${cleanMapel} otomatis dibuat untuk ${targetClasses.length} kelas sekaligus (${targetClasses.join(', ')}) · Total Skor ${totalMaxWeight}%${recalcSuffix}`
+          : `Kunci jawaban LJK ${cleanMapel} (${targetClasses[0]} · ${total - uploadedPgkCount} PG Biasa + ${uploadedPgkCount} PG Kompleks · Total Skor ${totalMaxWeight}%) tersimpan${recalcSuffix}`
       );
     } catch (error) {
       const msg =
@@ -1961,26 +2104,6 @@ export default function App() {
       kunciJawaban: payload.kunciJawaban,
     };
 
-    let touchedBundles = false;
-    for (const [bId, bundle] of resultBundlesRef.current.entries()) {
-      if (bundle.examId === cleanId && bundle.hasilMap) {
-        const nextHasilMap: Record<string, StoredStudentResult> = {};
-        for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
-          const recalc = recalculateResultWithManualAnswers(
-            { ...res, previewImage: '' },
-            res.detailJawaban || {},
-            cloudSafeExam
-          );
-          const { previewImage: _omit, ...stored } = recalc;
-          void _omit;
-          nextHasilMap[pKey] = stored;
-        }
-        bundle.hasilMap = nextHasilMap;
-        pendingBundleIdsRef.current.add(bId);
-        touchedBundles = true;
-      }
-    }
-
     pendingCloudExamsRef.current.set(cleanId, cloudSafeExam);
     explicitlyDeletedExamIdsRef.current.delete(cleanId);
     savePendingCloudExams(pendingCloudExamsRef.current);
@@ -1996,24 +2119,27 @@ export default function App() {
       return next;
     });
 
-    if (touchedBundles) {
-      rebuildResultsFromBundles();
-      flushPendingResultBundles();
-    }
+    const { recalculatedStudents } = await recalculateAndSyncResultsForExams([cloudSafeExam]);
 
     try {
       await setDoc(doc(db, 'exams', cleanId), payload);
       pendingCloudExamsRef.current.delete(cleanId);
       savePendingCloudExams(pendingCloudExamsRef.current);
       showNotification(
-        `Perubahan kunci jawaban ${cloudSafeExam.mapel} (${cloudSafeExam.kelas}) berhasil disimpan permanen ke Cloud Firebase${
-          touchedBundles ? ' & nilai siswa otomatis dihitung ulang!' : '!'
+        `Perubahan kunci & bobot ${cloudSafeExam.mapel} (${cloudSafeExam.kelas}) berhasil disimpan permanen ke Cloud Firebase${
+          recalculatedStudents > 0
+            ? ` & ${recalculatedStudents} nilai siswa otomatis menyesuaikan!`
+            : '!'
         }`
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `exams/${cleanId}`);
       showNotification(
-        `Perubahan kunci ${cloudSafeExam.mapel} tersimpan aman di perangkat dan akan tersinkron ke Cloud saat koneksi stabil.`,
+        `Perubahan kunci & bobot ${cloudSafeExam.mapel} tersimpan aman di perangkat${
+          recalculatedStudents > 0
+            ? ` (${recalculatedStudents} nilai siswa sudah menyesuaikan)`
+            : ''
+        } dan akan tersinkron ke Cloud saat koneksi stabil.`,
         'warning'
       );
     }
@@ -2193,7 +2319,6 @@ export default function App() {
 
     const createdExams: Exam[] = [];
     const createdIds = new Set<string>();
-    let touchedBundles = false;
     const examBatch = writeBatch(db);
 
     for (const targetKelas of targetClasses) {
@@ -2222,26 +2347,6 @@ export default function App() {
       pendingCloudExamsRef.current.set(cleanId, newExamObj);
       explicitlyDeletedExamIdsRef.current.delete(cleanId);
 
-      // Hitung ulang otomatis hasil scan yang sudah ada untuk ujian ini dengan bobot baru
-      for (const [bId, bundle] of resultBundlesRef.current.entries()) {
-        if (bundle.examId === cleanId && bundle.hasilMap) {
-          const nextHasilMap: Record<string, StoredStudentResult> = {};
-          for (const [pKey, res] of Object.entries(bundle.hasilMap)) {
-            const recalc = recalculateResultWithManualAnswers(
-              { ...res, previewImage: '' },
-              res.detailJawaban || {},
-              newExamObj
-            );
-            const { previewImage: _omit, ...stored } = recalc;
-            void _omit;
-            nextHasilMap[pKey] = stored;
-          }
-          bundle.hasilMap = nextHasilMap;
-          pendingBundleIdsRef.current.add(bId);
-          touchedBundles = true;
-        }
-      }
-
       examBatch.set(doc(db, 'exams', cleanId), payload);
     }
 
@@ -2260,10 +2365,7 @@ export default function App() {
     setIsCustomGuruKelas(false);
     setCustomGuruKelasText('');
 
-    if (touchedBundles) {
-      rebuildResultsFromBundles();
-      flushPendingResultBundles();
-    }
+    const { recalculatedStudents } = await recalculateAndSyncResultsForExams(createdExams);
 
     try {
       await examBatch.commit();
@@ -2274,7 +2376,11 @@ export default function App() {
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'exams');
       showNotification(
-        `Paket ${cleanMapel} tersimpan aman di perangkat dan akan tersinkron ke Cloud saat koneksi internet stabil.`,
+        `Paket ${cleanMapel} tersimpan aman di perangkat${
+          recalculatedStudents > 0
+            ? ` (${recalculatedStudents} nilai siswa sudah menyesuaikan)`
+            : ''
+        } dan akan tersinkron ke Cloud saat koneksi internet stabil.`,
         'warning'
       );
       return;
@@ -2285,10 +2391,14 @@ export default function App() {
     const pctMc = Number((finalMcCount * safeWeightMC).toFixed(1));
     const pctPgk = Number((finalPgkCount * safeWeightPGK).toFixed(1));
     const totalPct = Number((pctMc + pctPgk).toFixed(1));
+    const recalcSuffix =
+      recalculatedStudents > 0
+        ? ` & ${recalculatedStudents} nilai siswa otomatis menyesuaikan!`
+        : '!';
     showNotification(
       targetClasses.length > 1
-        ? `Paket ujian ${cleanMapel} tersimpan permanen ke Cloud untuk ${targetClasses.length} kelas (${targetClasses.join(', ')}) · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%!`
-        : `Kunci ${cleanMapel} (${targetClasses[0]} · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%) tersimpan permanen ke Cloud!`
+        ? `Paket ujian ${cleanMapel} tersimpan permanen ke Cloud untuk ${targetClasses.length} kelas (${targetClasses.join(', ')}) · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%${recalcSuffix}`
+        : `Kunci & bobot ${cleanMapel} (${targetClasses[0]} · ${finalMcCount} PG Biasa [${pctMc}%] + ${finalPgkCount} PG Kompleks [${pctPgk}%] = ${totalPct}%) tersimpan permanen ke Cloud${recalcSuffix}`
     );
   }
 
@@ -2337,6 +2447,8 @@ export default function App() {
       return next;
     });
 
+    const { recalculatedStudents } = await recalculateAndSyncResultsForExams(createdExams);
+
     try {
       await batch.commit();
       for (const ex of createdExams) {
@@ -2344,7 +2456,11 @@ export default function App() {
       }
       savePendingCloudExams(pendingCloudExamsRef.current);
       showNotification(
-        `Paket ujian ${sourceExam.mapel} berhasil disalin permanen ke ${cleanTargets.length} kelas (${cleanTargets.join(', ')})!`
+        `Paket ujian ${sourceExam.mapel} berhasil disalin permanen ke ${cleanTargets.length} kelas (${cleanTargets.join(', ')})${
+          recalculatedStudents > 0
+            ? ` & ${recalculatedStudents} nilai siswa otomatis menyesuaikan!`
+            : '!'
+        }`
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'exams');
@@ -2522,7 +2638,58 @@ export default function App() {
     return matchJenjang && matchSearch;
   });
 
-  const filteredResults = results.filter((r) => {
+  // Hitung ulang nilai secara live (0 ms) terhadap bobot & kunci bank soal terbaru.
+  // Menjamin perubahan bobot di bank soal (lokal maupun sinkronisasi antar perangkat) langsung menyesuaikan semua nilai.
+  const liveResults = React.useMemo(() => {
+    if (results.length === 0 || exams.length === 0) return results;
+    return results.map((res) => {
+      const matchedExam = findBestMatchingExamForResult(res, exams);
+      if (
+        !matchedExam ||
+        !res.detailJawaban ||
+        Object.keys(res.detailJawaban).length === 0
+      ) {
+        return res;
+      }
+      const recalc = recalculateResultWithManualAnswers(
+        res,
+        res.detailJawaban,
+        matchedExam
+      );
+      if (
+        recalc.skor === res.skor &&
+        recalc.benar === res.benar &&
+        recalc.salah === res.salah &&
+        recalc.kosong === res.kosong &&
+        recalc.statusRagu === res.statusRagu
+      ) {
+        return res;
+      }
+      return {
+        ...res,
+        benar: recalc.benar,
+        salah: recalc.salah,
+        kosong: recalc.kosong,
+        skor: recalc.skor,
+        statusRagu: recalc.statusRagu,
+      };
+    });
+  }, [results, exams]);
+
+  const liveInspectedResult = React.useMemo(() => {
+    if (!inspectedResult) return null;
+    return (
+      liveResults.find(
+        (r) =>
+          (inspectedResult.id && r.id === inspectedResult.id) ||
+          (r.presensi === inspectedResult.presensi &&
+            r.kelas === inspectedResult.kelas &&
+            r.mapel === inspectedResult.mapel)
+      ) || inspectedResult
+    );
+  }, [inspectedResult, liveResults]);
+
+  const filteredResults = liveResults.filter((r) => {
     const matchKelas = filterKelasRekap === 'SEMUA' || r.kelas === filterKelasRekap;
     const matchMapel =
       filterMapelRekap === 'SEMUA'
@@ -2538,7 +2705,7 @@ export default function App() {
 
   const classSummaryBreakdown = React.useMemo(() => {
     return allClassOptions.map((kls) => {
-      const classRows = results.filter(
+      const classRows = liveResults.filter(
         (r) =>
           r.kelas === kls &&
           (filterMapelRekap === 'SEMUA' ||
@@ -2565,7 +2732,7 @@ export default function App() {
         rows: classRows,
       };
     });
-  }, [allClassOptions, results, filterMapelRekap]);
+  }, [allClassOptions, liveResults, filterMapelRekap]);
 
   const avgScore =
     filteredResults.length > 0
@@ -2591,7 +2758,7 @@ export default function App() {
       : 0;
 
   const inspectedExam =
-    (inspectedResult && exams.find((e) => e.id === inspectedResult.examId)) ||
+    (liveInspectedResult && findBestMatchingExamForResult(liveInspectedResult, exams)) ||
     (filterMapelRekap !== 'SEMUA' && exams.find((e) => e.id === filterMapelRekap)) ||
     selectedExam;
 
@@ -2670,6 +2837,19 @@ export default function App() {
             >
               <Printer className="w-4 h-4" />
               Identitas Map Soal (PDF)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRoleMode('guru');
+                setTab('ujian');
+                setBatchLjkModalTrigger((prev) => prev + 1);
+              }}
+              className="hover:text-indigo-700 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent cursor-pointer inline-flex items-center gap-1.5 font-semibold text-indigo-700"
+              title="Download semua LJK bank soal dalam PDF (bisa pilih per paket atau semua bank soal)"
+            >
+              <FileText className="w-4 h-4" />
+              Download Semua LJK (PDF)
             </button>
             <button
               type="button"
@@ -2855,9 +3035,14 @@ export default function App() {
             selectedExam={selectedExam}
             onSelectExamId={setSelectedExamId}
             students={students}
-            resultsCountByExamAndClass={(examId, kls) =>
-              results.filter((r) => r.examId === examId && r.kelas === kls).length
-            }
+            resultsCountByExamAndClass={(examId, kls) => {
+              const targetEx = exams.find((e) => e.id === examId);
+              return liveResults.filter((r) =>
+                targetEx
+                  ? doesResultMatchExam(r, { ...targetEx, kelas: kls })
+                  : r.examId === examId && r.kelas === kls
+              ).length;
+            }}
             allClassOptions={allClassOptions}
             guruSubjectsByJenjang={guruSubjectsByJenjang}
             jenjangGuruFilter={jenjangGuruFilter}
@@ -2903,6 +3088,7 @@ export default function App() {
             buildFallbackClassStudents={buildFallbackClassStudents}
             showNotification={showNotification}
             openMapIdentityTrigger={mapIdentityModalTrigger}
+            openBatchLjkTrigger={batchLjkModalTrigger}
             onExportExamsBackup={handleExportExamsBackup}
             onImportExamsBackup={handleImportExamsBackup}
             onForceSyncExamsToCloud={handleForceSyncExamsToCloud}
@@ -2915,7 +3101,7 @@ export default function App() {
           <RecapPage
             exams={exams}
             selectedExam={selectedExam}
-            results={results}
+            results={liveResults}
             filteredResults={filteredResults}
             filterKelasRekap={filterKelasRekap}
             onChangeFilterKelasRekap={setFilterKelasRekap}
@@ -2930,7 +3116,7 @@ export default function App() {
             minScore={minScore}
             passCount={passCount}
             passRate={passRate}
-            inspectedResult={inspectedResult}
+            inspectedResult={liveInspectedResult}
             onSelectInspectedResult={setInspectedResult}
             inspectedExam={inspectedExam}
             onUpdateScanResult={handleUpdateScanResult}
@@ -3084,7 +3270,7 @@ export default function App() {
           classOptions={allClassOptions}
           onChangeActiveKelas={(kls) => setScanKelasFilter(kls)}
           students={students}
-          classResults={results.filter(
+          classResults={liveResults.filter(
             (r) =>
               r.kelas === (scanKelasFilter || scannerActiveExam.kelas) &&
               (r.examId === scannerActiveExam.id || r.mapel === scannerActiveExam.mapel)

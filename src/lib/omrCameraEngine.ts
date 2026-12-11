@@ -1386,7 +1386,9 @@ export function evaluateHumanisQuestion(
     weight: 2,
   };
   const isMa = safeKey.type === 'PGK' || safeKey.answers.length > 1;
-  const maxWeight = safeKey.weight || (isMa ? 6 : 2);
+  const parsedWeight = Number(safeKey.weight);
+  const maxWeight =
+    Number.isFinite(parsedWeight) && parsedWeight > 0 ? parsedWeight : isMa ? 6 : 2;
   const clean = (rawAnswer || '').toUpperCase().trim();
 
   if (!clean || clean === '-') {
@@ -1557,10 +1559,10 @@ export function recalculateResultWithManualAnswers(
   for (let q = 1; q <= activeQuestionCount; q++) {
     const qKey = exam.kunciJawaban[String(q)];
     if (!qKey) continue;
-    maxPoin += qKey.weight;
 
     const ans = (updatedDetailJawaban[String(q)] || '-').toUpperCase().trim();
     const evalRes = evaluateHumanisQuestion(qKey, ans);
+    maxPoin += evalRes.maxWeight;
 
     if (evalRes.status === 'kosong') {
       kosong++;
@@ -1795,7 +1797,14 @@ export function processCameraFrame(
       answers: ['A'],
       weight: 2,
     };
-    maxPoin += qKey.weight;
+    const isMaFallback = qKey.type === 'PGK' || qKey.answers.length > 1;
+    const parsedQWeight = Number(qKey.weight);
+    maxPoin +=
+      Number.isFinite(parsedQWeight) && parsedQWeight > 0
+        ? parsedQWeight
+        : isMaFallback
+        ? 6
+        : 2;
 
     // Jika ke-4 kotak anchor sudut LJK belum terkunci, jangan pernah membaca piksel acak sebagai jawaban
     if (!anchorCheck.locked) {

@@ -1391,3 +1391,220 @@ export async function generateExamFolderIdentityPdf(params: {
   return true;
 }
 
+export interface BatchLjkExamItem {
+  exam: Exam;
+  kelasLabel: string;
+  students: Student[];
+  dateKey?: string;
+  dateLabel?: string;
+}
+
+export interface BatchLjkProgress {
+  doneExams: number;
+  totalExams: number;
+  doneSheets: number;
+  totalSheets: number;
+  currentLabel: string;
+}
+
+function buildShadedAnswersForExamStudents(
+  exam: Exam,
+  students: Student[]
+): Record<string, Record<string, string>> {
+  const answersByStudentId: Record<string, Record<string, string>> = {};
+  const activeCount = Math.min(DEFAULT_LJK_CAPACITY, Math.max(1, exam.jumlahSoal));
+
+  students.forEach((st, sIdx) => {
+    const map: Record<string, string> = {};
+    for (let q = 1; q <= activeCount; q++) {
+      const qKey = exam.kunciJawaban[String(q)];
+      if (!qKey || qKey.answers.length === 0) {
+        map[String(q)] = 'A';
+        continue;
+      }
+      if (sIdx === 0) {
+        map[String(q)] = qKey.answers.join('');
+      } else if (qKey.type === 'PG') {
+        const keyOpt = qKey.answers[0] || 'A';
+        const keyIdx = Math.max(0, OPTIONS.indexOf(keyOpt as typeof OPTIONS[number]));
+        const shouldVary = (q + sIdx) % 7 === 0;
+        map[String(q)] = shouldVary
+          ? OPTIONS[(keyIdx + (sIdx % 4) + 1) % OPTIONS.length]
+          : keyOpt;
+      } else {
+        map[String(q)] = qKey.answers.join('');
+      }
+    }
+    answersByStudentId[st.id] = map;
+  });
+
+  return answersByStudentId;
+}
+
+/**
+ * Download massal LJK Bank Soal (2-in-1 A4) untuk paket yang dipilih atau semua bank soal sekaligus.
+ * Setiap paket bank soal otomatis dimulai pada halaman A4 baru agar rapi dipotong & dipisahkan per mapel/kelas.
+ * Mendukung mode 1 File PDF Gabungan atau Pisah File PDF per Tanggal Ujian.
+ */
+export async function generateBatchExamsLJKPdf(params: {
+  items: BatchLjkExamItem[];
+  mode?: 'blank' | 'shaded';
+  packMode?: 'single_pdf' | 'split_by_date';
+  onProgress?: (progress: BatchLjkProgress) => void;
+  onNotify?: (msg: string) => void;
+}): Promise<{ ok: boolean; filesCount: number; totalSheets: number }> {
+  const {
+    items,
+    mode = 'blank',
+    packMode = 'single_pdf',
+    onProgress,
+    onNotify,
+  } = params;
+
+  const validItems = items.filter((it) => it && it.students && it.students.length > 0);
+  if (validItems.length === 0) {
+    if (onNotify) {
+      onNotify('Belum ada bank soal terpilih yang memiliki daftar siswa untuk dicetak.');
+    }
+    return { ok: false, filesCount: 0, totalSheets: 0 };
+  }
+
+  const totalExams = validItems.length;
+  const totalSheets = validItems.reduce((sum, it) => sum + it.students.length, 0);
+  let doneExams = 0;
+  let doneSheets = 0;
+
+  // Kelompokkan paket menjadi daftar file PDF (1 grup jika single_pdf, atau per tanggal jika split_by_date)
+  const fileGroups: Array<{ fileName: string; groupItems: BatchLjkExamItem[] }> = [];
+  if (packMode === 'split_by_date') {
+    const byDate = new Map<string, { label: string; groupItems: BatchLjkExamItem[] }>();
+    for (const it of validItems) {
+      const dKey = it.dateKey || '9999-99-99';
+      const dLabel = it.dateLabel || 'Lainnya';
+      const existing = byDate.get(dKey);
+      if (existing) {
+        existing.groupItems.push(it);
+      } else {
+        byDate.set(dKey, { label: dLabel, groupItems: [it] });
+      }
+    }
+    let idx = 0;
+    for (const [dKey, entry] of byDate.entries()) {
+      idx += 1;
+      const safeLabel = entry.label
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_|_$/g, '')
+        .slice(0, 40);
+      const prefix = mode === 'shaded' ? 'LJK_Arsiran' : 'LJK_BankSoal';
+      const dayTag = dKey !== '9999-99-99' ? `Hari${idx}_${safeLabel}` : 'TanpaTanggal';
+      fileGroups.push({
+        fileName: `${prefix}_${dayTag}_${entry.groupItems.length}Paket.pdf`,
+        groupItems: entry.groupItems,
+      });
+    }
+  } else {
+    const prefix = mode === 'shaded' ? 'LJK_Arsiran_Gabungan' : 'LJK_BankSoal_Gabungan';
+    fileGroups.push({
+      fileName: `${prefix}_${validItems.length}_Paket.pdf`,
+      groupItems: validItems,
+    });
+  }
+
+  for (let gIdx = 0; gIdx < fileGroups.length; gIdx++) {
+    const { fileName, groupItems } = fileGroups[gIdx];
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    let isFirstPageInFile = true;
+
+    for (const item of groupItems) {
+      const { exam, kelasLabel, students } = item;
+      const shadedMap =
+        mode === 'shaded' ? buildShadedAnswersForExamStudents(exam, students) : null;
+      const currentLabel = `${kelasLabel} · ${exam.mapel}`;
+
+      for (let i = 0; i < students.length; i += 2) {
+        if (!isFirstPageInFile) {
+          doc.addPage();
+        }
+        isFirstPageInFile = false;
+
+        const studentTop = students[i];
+        await drawSingleHalfLJKPdf(
+          doc,
+          studentTop,
+          exam.mapel,
+          exam.namaUjian,
+          0,
+          exam,
+          shadedMap?.[studentTop.id] || null
+        );
+        doneSheets += 1;
+
+        // Garis Potong Tengah Halaman A4 Hitam Putih (y = 148.5 mm)
+        doc.setDrawColor(80, 80, 80);
+        doc.setLineWidth(0.3);
+        doc.setLineDashPattern([2.5, 2], 0);
+        doc.line(8, HALF_H, A4_W - 8, HALF_H);
+        doc.setLineDashPattern([], 0);
+
+        doc.setFillColor(255, 255, 255);
+        doc.rect(70, HALF_H - 2.3, 70, 4.2, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.2);
+        doc.setTextColor(60, 60, 60);
+        doc.text('✂ GARIS POTONG TENGAH A4 (1 HALAMAN = 2 LJK)', 105, HALF_H + 0.5, {
+          align: 'center',
+        });
+        doc.setTextColor(0);
+
+        if (i + 1 < students.length) {
+          const studentBottom = students[i + 1];
+          await drawSingleHalfLJKPdf(
+            doc,
+            studentBottom,
+            exam.mapel,
+            exam.namaUjian,
+            HALF_H,
+            exam,
+            shadedMap?.[studentBottom.id] || null
+          );
+          doneSheets += 1;
+        }
+
+        // Beri jeda singkat ke UI agar progress bar lancar & browser tidak macet pada batch besar
+        if (i % 6 === 0) {
+          if (onProgress) {
+            onProgress({
+              doneExams,
+              totalExams,
+              doneSheets,
+              totalSheets,
+              currentLabel,
+            });
+          }
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      doneExams += 1;
+      if (onProgress) {
+        onProgress({
+          doneExams,
+          totalExams,
+          doneSheets,
+          totalSheets,
+          currentLabel,
+        });
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    }
+
+    doc.save(fileName);
+    if (fileGroups.length > 1 && gIdx < fileGroups.length - 1) {
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+
+  return { ok: true, filesCount: fileGroups.length, totalSheets };
+}
+
+

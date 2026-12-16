@@ -31,6 +31,7 @@ export interface ScanResult {
   detectedMapel?: string;
   detectedExamId?: string;
   detectedJumlahSoal?: number;
+  uprightScore?: number;
 }
 
 export interface Point2D {
@@ -116,7 +117,9 @@ function buildOmrLuminanceMap(
     const g = imgData[i + 1];
     const b = imgData[i + 2];
     const baseGray = (r * 77 + g * 150 + b * 29) >> 8;
-    const blueExcess = b > r + 22 ? ((b - r - 22) * 3) >> 2 : 0;
+    // Hanya tekan cyan/biru terang cetakan form lama; tinta pulpen biru tua (baseGray <= 115) tetap dipertahankan gelap!
+    const blueExcess =
+      baseGray > 115 && b > r + 26 && g > r + 8 ? ((b - r - 26) * 3) >> 2 : 0;
     const val = baseGray + blueExcess;
     lum[j] = val > 255 ? 255 : val;
   }
@@ -620,12 +623,19 @@ export function probeLiveQrFromVideo(
   return decodeQrFromCroppedCanvas(workCanvas, true);
 }
 
+interface AnchorCandidate {
+  x: number;
+  y: number;
+  score: number;
+  darkLevel: number;
+}
+
 /**
- * Mencari titik pusat blok hitam anchor (kotak hitam 6x6 mm) di suatu kuadran sudut.
- * Memverifikasi adanya "cincin kertas putih" (white moat) di sekeliling kotak hitam
- * agar tidak salah mengunci meja gelap di luar kertas, kop ujian, atau kotak QR.
+ * Mencari kandidat blok hitam kotak 6x6 mm di kuadran sudut:
+ * - Kebal terhadap meja gelap di luar kertas (threshold dihitung relatif terhadap kertas putih kuadran & moat lokal)
+ * - Membedakan kotak persegi padat (sudut diagonal gelap) dari bulatan soal terarsir (sudut putih) dan pola QR (berongga)
  */
-function findDarkSquareInRegion(
+function findSquareCandidatesInRegion(
   lum: Uint8Array,
   width: number,
   height: number,
@@ -634,34 +644,53 @@ function findDarkSquareInRegion(
   x1: number,
   y1: number,
   cornerType: 'tl' | 'tr' | 'bl' | 'br'
-): Point2D | null {
-  let sum = 0;
+): AnchorCandidate[] {
+  HIST_BINS.fill(0);
   let count = 0;
-  let minVal = 255;
+  let sum = 0;
 
   const step = 2;
   for (let y = y0; y < y1; y += step) {
     const rowOffset = y * width;
     for (let x = x0; x < x1; x += step) {
       const v = lum[rowOffset + x];
+      HIST_BINS[v]++;
       sum += v;
       count++;
-      if (v < minVal) minVal = v;
     }
   }
-  if (count === 0) return null;
+  if (count === 0) return [];
+
+  // Kertas putih kuadran (persentil ke-80) agar meja gelap di sudut luar tidak merusak threshold
+  const p80Rank = Math.floor(count * 0.8);
+  const p10Rank = Math.floor(count * 0.1);
+  let acc = 0;
+  let paperPeak = 210;
+  let darkP10 = 40;
+  let gotP10 = false;
+  for (let b = 0; b < 256; b++) {
+    acc += HIST_BINS[b];
+    if (!gotP10 && acc >= p10Rank) {
+      darkP10 = b;
+      gotP10 = true;
+    }
+    if (acc >= p80Rank) {
+      paperPeak = b;
+      break;
+    }
+  }
+
   const avg = sum / count;
-  if (avg - minVal < 20) return null;
+  if (paperPeak < 85 || paperPeak - darkP10 < 24) return [];
 
-  const darkThresh = Math.min(168, minVal + (avg - minVal) * 0.45);
-  const brightMoatThresh = Math.max(darkThresh + 16, avg * 0.76);
+  // Ambang piksel gelap relatif terhadap puncak kertas putih (kebal bayangan meja hitam)
+  const darkThresh = Math.min(168, Math.max(darkP10 + 18, Math.round(paperPeak * 0.64)));
+  const brightMoatThresh = Math.max(darkThresh + 20, Math.round(paperPeak * 0.74));
 
-  const winRadius = Math.max(2, Math.round(Math.min(width, height) * 0.013));
-  const moatRadius = Math.max(winRadius + 3, Math.round(winRadius * 2.2));
-
-  let bestScore = -1;
-  let bestX = -1;
-  let bestY = -1;
+  // Setengah sisi kotak uji ~2.2mm (aman di dalam kotak 6x6mm = ±3mm, cukup lebar membedakan kotak vs bulatan 4.5mm)
+  const pxPerMm = Math.min(width / HALF_W, height / HALF_H);
+  const winRadius = Math.max(2, Math.round(pxPerMm * 2.15));
+  const moatRadius = Math.max(winRadius + 3, Math.round(pxPerMm * 4.8));
 
   const maxDist = Math.hypot(x1 - x0, y1 - y0) || 1;
   const cornerX = cornerType === 'tl' || cornerType === 'bl' ? x0 : x1;
@@ -672,26 +701,52 @@ function findDarkSquareInRegion(
   const searchX1 = Math.min(width - 1 - moatRadius, x1);
   const searchY1 = Math.min(height - 1 - moatRadius, y1);
 
+  const candidates: AnchorCandidate[] = [];
+  const winStep = winRadius >= 6 ? 2 : 1;
+
   for (let y = searchY0; y < searchY1; y += 2) {
     for (let x = searchX0; x < searchX1; x += 2) {
-      if (lum[y * width + x] > darkThresh) continue;
+      const centerLum = lum[y * width + x];
+      if (centerLum > darkThresh) continue;
 
       let darkPixels = 0;
       let totalWin = 0;
-      for (let dy = -winRadius; dy <= winRadius; dy++) {
+      let winLumSum = 0;
+      for (let dy = -winRadius; dy <= winRadius; dy += winStep) {
         const rOff = (y + dy) * width;
-        for (let dx = -winRadius; dx <= winRadius; dx++) {
+        for (let dx = -winRadius; dx <= winRadius; dx += winStep) {
+          const v = lum[rOff + x + dx];
           totalWin++;
-          if (lum[rOff + x + dx] <= darkThresh) {
+          winLumSum += v;
+          if (v <= darkThresh) {
             darkPixels++;
           }
         }
       }
 
-      const fillRatio = darkPixels / totalWin;
-      if (fillRatio < 0.40) continue;
+      const fillRatio = darkPixels / Math.max(1, totalWin);
+      if (fillRatio < 0.52) continue;
 
-      const moatOffsets = [
+      // Uji 4 sudut diagonal kotak persegi (bulatan berdiameter 4.5mm akan terang di sini; kotak 6x6mm tetap gelap!)
+      const diagOff = Math.max(2, Math.round(winRadius * 0.9));
+      let diagDark = 0;
+      const diagPts: Array<[number, number]> = [
+        [-diagOff, -diagOff],
+        [diagOff, -diagOff],
+        [-diagOff, diagOff],
+        [diagOff, diagOff],
+      ];
+      for (let d = 0; d < 4; d++) {
+        const px = x + diagPts[d][0];
+        const py = y + diagPts[d][1];
+        if (lum[py * width + px] <= darkThresh + 14) {
+          diagDark++;
+        }
+      }
+      if (diagDark < 2) continue;
+
+      // Cek cincin kertas putih di luar 6x6mm
+      const moatOffsets: Array<[number, number]> = [
         [-moatRadius, 0],
         [moatRadius, 0],
         [0, -moatRadius],
@@ -702,61 +757,101 @@ function findDarkSquareInRegion(
         [moatRadius, moatRadius],
       ];
       let brightSides = 0;
+      let moatBrightSum = 0;
+      let maxMoatLum = 0;
       for (let m = 0; m < moatOffsets.length; m++) {
         const mx = x + moatOffsets[m][0];
         const my = y + moatOffsets[m][1];
-        if (lum[my * width + mx] >= brightMoatThresh) {
+        const mv = lum[my * width + mx];
+        if (mv > maxMoatLum) maxMoatLum = mv;
+        if (mv >= brightMoatThresh) {
           brightSides++;
+          moatBrightSum += mv;
         }
       }
-      // Wajib sisi dalam ke arah pusat kertas terang (mencegah mengunci meja gelap di luar kertas)
+
+      // Wajib sisi ke arah dalam kertas terang (mencegah mengunci meja gelap di luar kertas)
       const innerDx = cornerType === 'tl' || cornerType === 'bl' ? moatRadius : -moatRadius;
       const innerDy = cornerType === 'tl' || cornerType === 'tr' ? moatRadius : -moatRadius;
-      const innerBright =
-        lum[(y + innerDy) * width + x] >= brightMoatThresh ||
-        lum[y * width + (x + innerDx)] >= brightMoatThresh ||
-        lum[(y + innerDy) * width + (x + innerDx)] >= brightMoatThresh;
+      const innerBrightCount =
+        (lum[(y + innerDy) * width + x] >= brightMoatThresh ? 1 : 0) +
+        (lum[y * width + (x + innerDx)] >= brightMoatThresh ? 1 : 0) +
+        (lum[(y + innerDy) * width + (x + innerDx)] >= brightMoatThresh ? 1 : 0);
 
-      // Toleran terhadap tepi meja gelap (minimal 4 dari 8 sisi terang + sisi dalam kertas terang)
-      if (!innerBright || brightSides < 4) continue;
+      if (innerBrightCount < 2 || brightSides < 4) continue;
+
+      const coreMean = winLumSum / Math.max(1, totalWin);
+      const moatMean = brightSides > 0 ? moatBrightSum / brightSides : maxMoatLum;
+      const contrastRatio = Math.min(1, Math.max(0, (moatMean - coreMean) / Math.max(60, moatMean)));
+      if (moatMean - coreMean < 36) continue;
 
       const distToCorner = Math.hypot(x - cornerX, y - cornerY);
       const cornerProximity = 1 - Math.min(1, distToCorner / maxDist);
       const moatBonus = brightSides / 8;
-      // Prioritaskan kotak hitam pekat yang dikelilingi kertas putih di kuadran sudut
-      const totalScore = fillRatio * 0.42 + moatBonus * 0.28 + cornerProximity * 0.30;
+      const squareBonus = diagDark / 4;
 
-      if (totalScore > bestScore) {
-        bestScore = totalScore;
-        bestX = x;
-        bestY = y;
-      }
+      const totalScore =
+        fillRatio * 0.30 +
+        squareBonus * 0.16 +
+        contrastRatio * 0.22 +
+        moatBonus * 0.14 +
+        cornerProximity * 0.18;
+
+      candidates.push({
+        x,
+        y,
+        score: totalScore,
+        darkLevel: Math.min(168, Math.round(coreMean + (moatMean - coreMean) * 0.42)),
+      });
     }
   }
 
-  if (bestX < 0 || bestY < 0) return null;
+  if (candidates.length === 0) return [];
+  candidates.sort((a, b) => b.score - a.score);
+
+  // Ambil hingga 4 puncak kandidat terpisah agar detectFourAnchors dapat memilih kombinasi 4 sudut paling presisi
+  const nmsRadius = Math.max(8, Math.round(Math.min(width, height) * 0.045));
+  const picked: AnchorCandidate[] = [];
+  for (let i = 0; i < candidates.length && picked.length < 4; i++) {
+    const c = candidates[i];
+    const tooClose = picked.some((p) => Math.hypot(p.x - c.x, p.y - c.y) < nmsRadius);
+    if (!tooClose) {
+      picked.push(c);
+    }
+  }
+  return picked;
+}
+
+function refineSquareCenter(
+  lum: Uint8Array,
+  width: number,
+  height: number,
+  cand: AnchorCandidate
+): Point2D {
+  const pxPerMm = Math.min(width / HALF_W, height / HALF_H);
+  const refineR = Math.max(3, Math.round(pxPerMm * 3.4));
+  const thresh = cand.darkLevel;
 
   let cxSum = 0;
   let cySum = 0;
   let cWeight = 0;
-  const refineR = winRadius + 2;
   for (let dy = -refineR; dy <= refineR; dy++) {
-    const py = bestY + dy;
+    const py = cand.y + dy;
     if (py < 0 || py >= height) continue;
+    const rowOff = py * width;
     for (let dx = -refineR; dx <= refineR; dx++) {
-      const px = bestX + dx;
+      const px = cand.x + dx;
       if (px < 0 || px >= width) continue;
-      const v = lum[py * width + px];
-      if (v <= darkThresh) {
-        const w = darkThresh - v + 1;
+      const v = lum[rowOff + px];
+      if (v <= thresh) {
+        const w = thresh - v + 1;
         cxSum += px * w;
         cySum += py * w;
         cWeight += w;
       }
     }
   }
-
-  if (cWeight === 0) return { x: bestX, y: bestY };
+  if (cWeight === 0) return { x: cand.x, y: cand.y };
   return {
     x: cxSum / cWeight,
     y: cySum / cWeight,
@@ -764,8 +859,9 @@ function findDarkSquareInRegion(
 }
 
 /**
- * Deteksi 4 kotak hitam sudut (HALF_ANCHORS) secara presisi & toleran terhadap jarak kamera HP.
- * Area pencarian diperluas ke 33% lebar x 33% tinggi agar tetap mudah mengunci meski LJK agak jauh atau miring.
+ * Deteksi 4 kotak hitam sudut (HALF_ANCHORS) secara presisi:
+ * Menguji kombinasi kandidat kuadran terhadap simetri persegi panjang & rasio aspek LJK (184 / 128.5 = 1.432)
+ * sehingga tidak pernah salah mengunci pola QR di kanan-atas atau bulatan terarsir di kanan-bawah.
  */
 export function detectFourAnchors(
   ctx: CanvasRenderingContext2D,
@@ -775,13 +871,31 @@ export function detectFourAnchors(
   const imgData = ctx.getImageData(0, 0, width, height).data;
   const lum = buildOmrLuminanceMap(imgData, width, height);
 
-  const qW = Math.floor(width * 0.33);
-  const qH = Math.floor(height * 0.33);
+  const qW = Math.floor(width * 0.34);
+  const qH = Math.floor(height * 0.34);
 
-  const tl = findDarkSquareInRegion(lum, width, height, 2, 2, qW, qH, 'tl');
-  const tr = findDarkSquareInRegion(lum, width, height, width - qW, 2, width - 2, qH, 'tr');
-  const bl = findDarkSquareInRegion(lum, width, height, 2, height - qH, qW, height - 2, 'bl');
-  const br = findDarkSquareInRegion(
+  const tlCands = findSquareCandidatesInRegion(lum, width, height, 2, 2, qW, qH, 'tl');
+  const trCands = findSquareCandidatesInRegion(
+    lum,
+    width,
+    height,
+    width - qW,
+    2,
+    width - 2,
+    qH,
+    'tr'
+  );
+  const blCands = findSquareCandidatesInRegion(
+    lum,
+    width,
+    height,
+    2,
+    height - qH,
+    qW,
+    height - 2,
+    'bl'
+  );
+  const brCands = findSquareCandidatesInRegion(
     lum,
     width,
     height,
@@ -792,41 +906,87 @@ export function detectFourAnchors(
     'br'
   );
 
-  const rawCount = [tl, tr, bl, br].filter(Boolean).length;
-  let geometryValid = false;
+  let bestTuple: {
+    tl: AnchorCandidate;
+    tr: AnchorCandidate;
+    bl: AnchorCandidate;
+    br: AnchorCandidate;
+    comboScore: number;
+  } | null = null;
 
-  // Wajib ke-4 anchor sudut terdeteksi & membentuk persegi panjang perspektif yang wajar (toleran jarak & kemiringan HP)
-  if (rawCount === 4 && tl && tr && bl && br) {
-    const topW = Math.hypot(tr.x - tl.x, tr.y - tl.y);
-    const botW = Math.hypot(br.x - bl.x, br.y - bl.y);
-    const leftH = Math.hypot(bl.x - tl.x, bl.y - tl.y);
-    const rightH = Math.hypot(br.x - tr.x, br.y - tr.y);
-    const diag1 = Math.hypot(br.x - tl.x, br.y - tl.y);
-    const diag2 = Math.hypot(bl.x - tr.x, bl.y - tr.y);
+  const expectedAnchorRatio = (HALF_ANCHORS.tr.x - HALF_ANCHORS.tl.x) / (HALF_ANCHORS.bl.y - HALF_ANCHORS.tl.y); // ~1.4319
 
-    const isConvexOrder =
-      tr.x > tl.x + width * 0.34 &&
-      br.x > bl.x + width * 0.34 &&
-      bl.y > tl.y + height * 0.34 &&
-      br.y > tr.y + height * 0.34;
+  if (tlCands.length > 0 && trCands.length > 0 && blCands.length > 0 && brCands.length > 0) {
+    for (const tl of tlCands) {
+      for (const tr of trCands) {
+        if (tr.x <= tl.x + width * 0.34) continue;
+        for (const bl of blCands) {
+          if (bl.y <= tl.y + height * 0.34) continue;
+          for (const br of brCands) {
+            if (br.x <= bl.x + width * 0.34 || br.y <= tr.y + height * 0.34) continue;
 
-    if (
-      isConvexOrder &&
-      topW > width * 0.36 &&
-      botW > width * 0.36 &&
-      leftH > height * 0.36 &&
-      rightH > height * 0.36 &&
-      Math.abs(topW - botW) < Math.max(topW, botW) * 0.32 &&
-      Math.abs(leftH - rightH) < Math.max(leftH, rightH) * 0.32 &&
-      Math.abs(diag1 - diag2) < Math.max(diag1, diag2) * 0.28
-    ) {
-      geometryValid = true;
+            const topW = Math.hypot(tr.x - tl.x, tr.y - tl.y);
+            const botW = Math.hypot(br.x - bl.x, br.y - bl.y);
+            const leftH = Math.hypot(bl.x - tl.x, bl.y - tl.y);
+            const rightH = Math.hypot(br.x - tr.x, br.y - tr.y);
+            const diag1 = Math.hypot(br.x - tl.x, br.y - tl.y);
+            const diag2 = Math.hypot(bl.x - tr.x, bl.y - tr.y);
+
+            if (
+              topW <= width * 0.36 ||
+              botW <= width * 0.36 ||
+              leftH <= height * 0.36 ||
+              rightH <= height * 0.36
+            ) {
+              continue;
+            }
+
+            const wErr = Math.abs(topW - botW) / Math.max(topW, botW);
+            const hErr = Math.abs(leftH - rightH) / Math.max(leftH, rightH);
+            const dErr = Math.abs(diag1 - diag2) / Math.max(diag1, diag2);
+            if (wErr >= 0.28 || hErr >= 0.28 || dErr >= 0.24) continue;
+
+            const avgW = (topW + botW) * 0.5;
+            const avgH = (leftH + rightH) * 0.5;
+            const rectRatio = avgW / Math.max(1, avgH);
+            const ratioDiff = Math.abs(rectRatio - expectedAnchorRatio) / expectedAnchorRatio;
+            if (ratioDiff > 0.45) continue;
+
+            const avgCandScore = (tl.score + tr.score + bl.score + br.score) * 0.25;
+            const geomPenalty = wErr * 0.55 + hErr * 0.55 + dErr * 0.65 + ratioDiff * 0.25;
+            const comboScore = avgCandScore - geomPenalty;
+
+            if (!bestTuple || comboScore > bestTuple.comboScore) {
+              bestTuple = { tl, tr, bl, br, comboScore };
+            }
+          }
+        }
+      }
     }
   }
 
+  if (bestTuple) {
+    return {
+      locked: true,
+      corners: {
+        tl: refineSquareCenter(lum, width, height, bestTuple.tl),
+        tr: refineSquareCenter(lum, width, height, bestTuple.tr),
+        bl: refineSquareCenter(lum, width, height, bestTuple.bl),
+        br: refineSquareCenter(lum, width, height, bestTuple.br),
+      },
+      lockedCount: 4,
+    };
+  }
+
+  const tlPt = tlCands[0] ? refineSquareCenter(lum, width, height, tlCands[0]) : null;
+  const trPt = trCands[0] ? refineSquareCenter(lum, width, height, trCands[0]) : null;
+  const blPt = blCands[0] ? refineSquareCenter(lum, width, height, blCands[0]) : null;
+  const brPt = brCands[0] ? refineSquareCenter(lum, width, height, brCands[0]) : null;
+  const rawCount = [tlPt, trPt, blPt, brPt].filter(Boolean).length;
+
   return {
-    locked: geometryValid,
-    corners: { tl, tr, bl, br },
+    locked: false,
+    corners: { tl: tlPt, tr: trPt, bl: blPt, br: brPt },
     lockedCount: rawCount,
   };
 }
@@ -1093,22 +1253,21 @@ function measureBubbleFill(
     for (let b = 0; b < 256; b++) {
       acc += HIST_BINS[b];
       if (acc >= targetRank) {
-        paperLum = Math.max(80, b);
+        paperLum = Math.max(75, b);
         break;
       }
     }
   }
 
   // Interior bulatan:
-  // - coreR = 0.68 * radiusPx (aman di dalam garis lingkaran 1.0 * radiusPx, menangkap arsiran pensil & silang/centang pulpen)
-  // - donutInnerR = 0.35 * radiusPx (di luar huruf cetakan kecil A/B/C/D/E di pusat bulatan -> 100% kertas putih jika kosong!)
-  const coreR = Math.max(2.8, radiusPx * 0.68);
+  // - coreR = 0.67 * radiusPx (aman dari garis lingkaran luar 1.0 * radiusPx)
+  // - donutInnerR = 0.42 * radiusPx (aman di luar huruf cetakan 5.3pt A/B/C/D/E di tengah bulatan)
+  const coreR = Math.max(2.8, radiusPx * 0.67);
   const coreR2 = coreR * coreR;
-  const donutInnerR = Math.max(1.5, radiusPx * 0.35);
+  const donutInnerR = Math.max(1.8, radiusPx * 0.42);
   const donutInnerR2 = donutInnerR * donutInnerR;
 
-  // Ambang piksel gelap peka untuk pensil 2B tipis maupun pulpen: >= 17% lebih gelap & >= 20 level di bawah kertas lokal
-  const darkPixelThresh = Math.min(paperLum * 0.83, paperLum - 20);
+  const darkPixelThresh = Math.min(paperLum * 0.81, paperLum - 21);
 
   const bx0 = Math.max(0, Math.floor(cx - coreR));
   const by0 = Math.max(0, Math.floor(cy - coreR));
@@ -1124,7 +1283,6 @@ function measureBubbleFill(
   let donutSum = 0;
   let donutDarkCount = 0;
 
-  // Histogram terpisah ringan untuk zona donut bebas-huruf (menghitung persentil-25 untuk mendeteksi silang/centang tipis)
   const donutBins = new Uint16Array(256);
 
   for (let py = by0; py <= by1; py++) {
@@ -1159,8 +1317,6 @@ function measureBubbleFill(
   const darkRatio = coreCount > 0 ? coreDarkCount / coreCount : 0;
   const donutDarkRatio = donutCount > 0 ? donutDarkCount / donutCount : darkRatio;
 
-  // Hitung Median (persentil ke-50) kecerahan core:
-  // Pada bulatan kosong, >80% piksel adalah kertas putih sehingga medianLum = kertas putih!
   let medianLum = coreLum;
   if (coreCount > 0) {
     const medianRank = Math.floor(coreCount * 0.50);
@@ -1174,8 +1330,6 @@ function measureBubbleFill(
     }
   }
 
-  // Hitung Persentil-25 zona donut bebas-huruf:
-  // Pada bulatan KOSONG, persentil-25 zona donut tetap putih bersih; pada tanda silang/centang pulpen atau pensil tipis, langsung gelap drastis!
   let donutP25Lum = donutLum;
   if (donutCount > 0) {
     const p25Rank = Math.max(1, Math.floor(donutCount * 0.25));
@@ -1189,8 +1343,7 @@ function measureBubbleFill(
     }
   }
 
-  // effLum menggabungkan Zona Donut Bebas-Huruf (52%), Median (23%), dan Rata-rata Core (25%)
-  const effLum = donutLum * 0.52 + medianLum * 0.23 + coreLum * 0.25;
+  const effLum = donutLum * 0.62 + medianLum * 0.26 + coreLum * 0.12;
   const contrastDrop = Math.max(0, (paperLum - effLum) / Math.max(60, paperLum));
   const fillScore = contrastDrop * 0.45 + donutDarkRatio * 0.35 + darkRatio * 0.20;
 
@@ -1210,30 +1363,104 @@ function measureBubbleFill(
 }
 
 /**
- * Kalibrasi halus grid per kolom (±2px maksimum) yang HANYA aktif apabila terdapat
- * bulatan yang benar-benar dihitamkan dengan kontras tinggi (spread >= 34).
- * Jika lembar LJK kosong, offset dijamin tetap { dx: 0, dy: 0 }.
+ * Mengukur kecocokan garis bingkai kolom cetak (x=[18,61,104,147], lebar 38.5mm, y=46.5..131mm)
+ * pada offset kandidat (dx, dy) untuk mengunci grid secara sub-piksel meski LJK kosong atau miring/melengkung.
  */
-function calibrateGlobalGridOffset(
+function measureColumnBorderScore(
+  lum: Uint8Array,
+  width: number,
+  height: number,
+  scaleX: number,
+  scaleY: number,
+  colIdx: number,
+  dx: number,
+  dy: number
+): number {
+  const colBoxLeft = [18, 61, 104, 147];
+  const bxMm = colBoxLeft[colIdx];
+  if (bxMm === undefined) return 0;
+
+  const leftX = Math.round(bxMm * scaleX + dx);
+  const rightX = Math.round((bxMm + 38.5) * scaleX + dx);
+  const topY = Math.round(46.5 * scaleY + dy);
+  const headerY = Math.round(52.3 * scaleY + dy);
+  const botY = Math.round(131.0 * scaleY + dy);
+
+  let contrastTotal = 0;
+  let validSamples = 0;
+
+  const sampleVertLine = (lx: number) => {
+    if (lx < 4 || lx >= width - 4) return;
+    for (let m = 0; m < 8; m++) {
+      const py = Math.round((55 + m * 9.5) * scaleY + dy);
+      if (py < 0 || py >= height) continue;
+      const rowOff = py * width;
+      const lineV = Math.min(lum[rowOff + lx], lum[rowOff + lx - 1], lum[rowOff + lx + 1]);
+      const flankV = (lum[rowOff + lx - 4] + lum[rowOff + lx + 4]) * 0.5;
+      const diff = flankV - lineV;
+      if (diff > 18) {
+        contrastTotal += Math.min(90, diff);
+        validSamples++;
+      }
+    }
+  };
+
+  const sampleHorizLine = (ly: number) => {
+    if (ly < 4 || ly >= height - 4) return;
+    for (let m = 0; m < 8; m++) {
+      const px = Math.round((bxMm + 3 + m * 4.5) * scaleX + dx);
+      if (px < 0 || px >= width) continue;
+      const lineV = Math.min(
+        lum[ly * width + px],
+        lum[(ly - 1) * width + px],
+        lum[(ly + 1) * width + px]
+      );
+      const flankV = (lum[(ly - 4) * width + px] + lum[(ly + 4) * width + px]) * 0.5;
+      const diff = flankV - lineV;
+      if (diff > 18) {
+        contrastTotal += Math.min(90, diff);
+        validSamples++;
+      }
+    }
+  };
+
+  sampleVertLine(leftX);
+  sampleVertLine(rightX);
+  sampleHorizLine(topY);
+  sampleHorizLine(headerY);
+  sampleHorizLine(botY);
+
+  return validSamples >= 8 ? contrastTotal / validSamples : 0;
+}
+
+/**
+ * Kalibrasi global & per-kolom (anti-drift ±6px global, ±3px per-kolom) menggunakan kombinasi
+ * garis bingkai kolom LJK + kontras bulatan terarsir sehingga tetap 100% presisi hingga kolom ke-4 (No. 31-40).
+ */
+function calibrateGridOffsets(
   lum: Uint8Array,
   width: number,
   height: number,
   scaleX: number,
   scaleY: number,
   activeQuestionCount: number
-): { dx: number; dy: number } {
-  const candidates = [-3, -2, -1, 0, 1, 2, 3];
-  let bestOffset = { dx: 0, dy: 0 };
-  let bestScore = 0; // Offset (0,0) menjadi default kecuali ada baris terarsir nyata yang lebih baik
-
-  const maxSample = Math.min(activeQuestionCount, 24);
+): { global: { dx: number; dy: number }; byCol: Array<{ dx: number; dy: number }> } {
+  const candidates = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5];
+  let bestGlobal = { dx: 0, dy: 0 };
+  let bestGlobalScore = -1;
 
   for (const dy of candidates) {
     for (const dx of candidates) {
+      // 1. Skor keselarasan garis bingkai ke-4 kolom cetak (selalu ada meski soal kosong)
+      let borderSum = 0;
+      for (let c = 0; c < 4; c++) {
+        borderSum += measureColumnBorderScore(lum, width, height, scaleX, scaleY, c, dx, dy);
+      }
+
+      // 2. Skor kontras bulatan terarsir pada seluruh kolom aktif
       let validFilledRows = 0;
       let contrastSum = 0;
-
-      for (let q = 1; q <= maxSample; q++) {
+      for (let q = 1; q <= activeQuestionCount; q += 2) {
         let minLum = 255;
         let secondMaxLum = 0;
         let maxLum = 0;
@@ -1242,7 +1469,7 @@ function calibrateGlobalGridOffset(
           const pos = getHalfBubblePosition(q, optIdx, 0);
           const cx = Math.round(pos.x * scaleX + dx);
           const cy = Math.round(pos.y * scaleY + dy);
-          const r = Math.max(2, Math.round(pos.radius * scaleX * 0.55));
+          const r = Math.max(2, Math.round(pos.radius * scaleX * 0.56));
 
           let s = 0;
           let c = 0;
@@ -1263,24 +1490,123 @@ function calibrateGlobalGridOffset(
           }
         }
 
-        // Hanya hitung baris yang benar-benar memiliki bulatan gelap (bukan bulatan kosong!)
         const spread = secondMaxLum - minLum;
-        if (spread >= 24 && minLum < secondMaxLum * 0.84) {
+        if (spread >= 22 && minLum < secondMaxLum * 0.85) {
           validFilledRows++;
           contrastSum += spread;
         }
       }
 
-      const penalty = (Math.abs(dx) + Math.abs(dy)) * 3.5;
-      const score = validFilledRows >= 2 ? contrastSum - penalty : -1;
-      if (score > bestScore) {
-        bestScore = score;
-        bestOffset = { dx, dy };
+      const penalty = (Math.abs(dx) + Math.abs(dy)) * 2.2;
+      const bubbleScore = validFilledRows >= 2 ? contrastSum * 0.6 : 0;
+      const score = borderSum * 2.5 + bubbleScore - penalty;
+      if (score > bestGlobalScore) {
+        bestGlobalScore = score;
+        bestGlobal = { dx, dy };
       }
     }
   }
 
-  return bestOffset;
+  // Kalibrasi halus independen per-kolom (±2px di sekitar global) untuk mengatasi kertas melengkung / miring ringan
+  const localDeltas = [-2, -1, 0, 1, 2];
+  const byCol: Array<{ dx: number; dy: number }> = [];
+  for (let colIdx = 0; colIdx < 4; colIdx++) {
+    let bestColOffset = { ...bestGlobal };
+    let bestColScore = -1;
+    const qStart = colIdx * 10 + 1;
+    const qEnd = Math.min(activeQuestionCount, (colIdx + 1) * 10);
+
+    for (const ddy of localDeltas) {
+      for (const ddx of localDeltas) {
+        const dx = bestGlobal.dx + ddx;
+        const dy = bestGlobal.dy + ddy;
+        const borderScore = measureColumnBorderScore(lum, width, height, scaleX, scaleY, colIdx, dx, dy);
+
+        let colBubbleContrast = 0;
+        let colFilled = 0;
+        for (let q = qStart; q <= qEnd; q++) {
+          let minLum = 255;
+          let secondMaxLum = 0;
+          let maxLum = 0;
+          for (let optIdx = 0; optIdx < OPTIONS.length; optIdx++) {
+            const pos = getHalfBubblePosition(q, optIdx, 0);
+            const cx = Math.round(pos.x * scaleX + dx);
+            const cy = Math.round(pos.y * scaleY + dy);
+            const r = Math.max(2, Math.round(pos.radius * scaleX * 0.56));
+            let s = 0;
+            let c = 0;
+            for (let py = Math.max(0, cy - r); py <= Math.min(height - 1, cy + r); py += 2) {
+              const rowOff = py * width;
+              for (let px = Math.max(0, cx - r); px <= Math.min(width - 1, cx + r); px += 2) {
+                s += lum[rowOff + px];
+                c++;
+              }
+            }
+            const avg = c > 0 ? s / c : 230;
+            if (avg < minLum) minLum = avg;
+            if (avg > maxLum) {
+              secondMaxLum = maxLum;
+              maxLum = avg;
+            } else if (avg > secondMaxLum) {
+              secondMaxLum = avg;
+            }
+          }
+          const spread = secondMaxLum - minLum;
+          if (spread >= 24 && minLum < secondMaxLum * 0.85) {
+            colFilled++;
+            colBubbleContrast += spread;
+          }
+        }
+
+        const localPenalty = (Math.abs(ddx) + Math.abs(ddy)) * 1.8;
+        const score = borderScore * 2.2 + (colFilled >= 1 ? colBubbleContrast * 0.5 : 0) - localPenalty;
+        if (score > bestColScore) {
+          bestColScore = score;
+          bestColOffset = { dx, dy };
+        }
+      }
+    }
+    byCol.push(bestColOffset);
+  }
+
+  return { global: bestGlobal, byCol };
+}
+
+/**
+ * Menilai apakah citra warped berada dalam orientasi tegak (bukan terbalik 180°):
+ * Mengukur keberadaan kotak QR & Kop di bagian atas vs area polos/bulatan di bagian bawah.
+ */
+function computeWarpedUprightScore(
+  lum: Uint8Array,
+  width: number,
+  height: number
+): number {
+  const scaleX = width / HALF_W;
+  const scaleY = height / HALF_H;
+
+  const measureDarkFraction = (x0Mm: number, y0Mm: number, x1Mm: number, y1Mm: number): number => {
+    const x0 = Math.max(0, Math.floor(x0Mm * scaleX));
+    const y0 = Math.max(0, Math.floor(y0Mm * scaleY));
+    const x1 = Math.min(width - 1, Math.ceil(x1Mm * scaleX));
+    const y1 = Math.min(height - 1, Math.ceil(y1Mm * scaleY));
+    let dark = 0;
+    let total = 0;
+    for (let y = y0; y <= y1; y += 2) {
+      const rowOff = y * width;
+      for (let x = x0; x <= x1; x += 2) {
+        total++;
+        if (lum[rowOff + x] < 140) dark++;
+      }
+    }
+    return total > 0 ? dark / total : 0;
+  };
+
+  const qrTopRightDark = measureDarkFraction(166.5, 22.5, 187.5, 43.5);
+  const qrFlippedBotLeftDark = measureDarkFraction(22.5, 105.0, 43.5, 126.0);
+  const kopTopDark = measureDarkFraction(20, 7.5, 130, 16.5);
+  const bottomMarginDark = measureDarkFraction(20, 132.0, 130, 141.0);
+
+  return (qrTopRightDark - qrFlippedBotLeftDark) * 100 + (kopTopDark - bottomMarginDark) * 40;
 }
 
 /**
@@ -1728,8 +2054,10 @@ export function processCameraFrame(
     Math.max(1, gradingExam.jumlahSoal)
   );
 
-  // Kalibrasi pergeseran halus grid bulatan (anti-drift)
-  const gridOffset = calibrateGlobalGridOffset(
+  const uprightScore = computeWarpedUprightScore(lumMap, w, h);
+
+  // Kalibrasi pergeseran halus grid global + per-kolom (anti-drift hingga kolom ke-4)
+  const gridCalibration = calibrateGridOffsets(
     lumMap,
     w,
     h,
@@ -1753,21 +2081,20 @@ export function processCameraFrame(
     });
   }
 
-  // Ambang verifikasi berlapis berdasarkan tingkat kepekaan:
-  // Menjamin bulatan KOSONG (yang hanya berisi huruf cetakan A/B/C/D/E di pusat) 100% terbaca KOSONG (0 poin),
-  // sedangkan bulatan yang dihitamkan pensil 2B tipis, pulpen, maupun tanda silang/centang terdeteksi sangat sensitif & akurat.
+  // Ambang verifikasi berbasis selisih terhadap kertas lokal tiap bulatan (kebal bayangan miring & kemiringan cahaya):
+  // Mengunci bulatan kosong agar 0% false-positive, namun sangat akurat menangkap arsiran pensil 2B & silang/centang pulpen.
   const minDropRatio =
-    sensitivity === 'sangat_peka' ? 0.08 : sensitivity === 'tinggi' ? 0.12 : 0.17;
+    sensitivity === 'sangat_peka' ? 0.085 : sensitivity === 'tinggi' ? 0.115 : 0.155;
   const minDropAbs =
-    sensitivity === 'sangat_peka' ? 11.5 : sensitivity === 'tinggi' ? 16.5 : 23.0;
+    sensitivity === 'sangat_peka' ? 13.5 : sensitivity === 'tinggi' ? 18.0 : 24.0;
   const minDarkRatio =
-    sensitivity === 'sangat_peka' ? 0.16 : sensitivity === 'tinggi' ? 0.24 : 0.34;
+    sensitivity === 'sangat_peka' ? 0.19 : sensitivity === 'tinggi' ? 0.25 : 0.33;
   const minDonutDarkRatio =
-    sensitivity === 'sangat_peka' ? 0.14 : sensitivity === 'tinggi' ? 0.20 : 0.28;
+    sensitivity === 'sangat_peka' ? 0.16 : sensitivity === 'tinggi' ? 0.21 : 0.28;
   const minDonutP25Drop =
-    sensitivity === 'sangat_peka' ? 22.0 : sensitivity === 'tinggi' ? 30.0 : 38.0;
+    sensitivity === 'sangat_peka' ? 26.0 : sensitivity === 'tinggi' ? 32.0 : 40.0;
   const noiseMultiplier =
-    sensitivity === 'sangat_peka' ? 1.90 : sensitivity === 'tinggi' ? 2.25 : 2.60;
+    sensitivity === 'sangat_peka' ? 2.05 : sensitivity === 'tinggi' ? 2.30 : 2.60;
 
   let benar = 0;
   let salah = 0;
@@ -1778,14 +2105,17 @@ export function processCameraFrame(
   const detailJawaban: Record<string, string> = {};
 
   for (let q = 1; q <= DEFAULT_LJK_CAPACITY; q++) {
+    const colIdx = Math.min(3, Math.floor((q - 1) / 10));
+    const colOffset = gridCalibration.byCol[colIdx] || gridCalibration.global;
+
     if (q > activeQuestionCount) {
       const firstPos = getHalfBubblePosition(q, 0, 0);
       const lastPos = getHalfBubblePosition(q, 4, 0);
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
       ctx.lineWidth = 1.2;
       ctx.strokeRect(
-        (firstPos.x - firstPos.radius) * scaleX + gridOffset.dx,
-        (firstPos.y - firstPos.radius) * scaleY + gridOffset.dy,
+        (firstPos.x - firstPos.radius) * scaleX + colOffset.dx,
+        (firstPos.y - firstPos.radius) * scaleY + colOffset.dy,
         (lastPos.x - firstPos.x + firstPos.radius * 2) * scaleX,
         firstPos.radius * 2 * scaleY
       );
@@ -1806,7 +2136,6 @@ export function processCameraFrame(
         ? 6
         : 2;
 
-    // Jika ke-4 kotak anchor sudut LJK belum terkunci, jangan pernah membaca piksel acak sebagai jawaban
     if (!anchorCheck.locked) {
       kosong++;
       detailJawaban[String(q)] = '-';
@@ -1815,10 +2144,16 @@ export function processCameraFrame(
 
     const rowScores = OPTIONS.map((opt, optIdx) => {
       const pos = getHalfBubblePosition(q, optIdx, 0);
-      const expectedCx = pos.x * scaleX + gridOffset.dx;
-      const expectedCy = pos.y * scaleY + gridOffset.dy;
+      const expectedCx = pos.x * scaleX + colOffset.dx;
+      const expectedCy = pos.y * scaleY + colOffset.dy;
       const r = pos.radius * scaleX;
       const sample = measureBubbleFill(lumMap, w, h, expectedCx, expectedCy, r);
+      const localDrop = Math.max(0, sample.paperLum - sample.effLum);
+      const localDropRatio = localDrop / Math.max(60, sample.paperLum);
+      const localDonutDrop = Math.max(0, sample.paperLum - sample.donutLum);
+      const localDonutP25Drop = Math.max(0, sample.paperLum - sample.donutP25Lum);
+      const localMedianDrop = Math.max(0, sample.paperLum - sample.medianLum);
+
       return {
         opt,
         cx: sample.bestX,
@@ -1833,6 +2168,11 @@ export function processCameraFrame(
         darkRatio: sample.darkRatio,
         donutDarkRatio: sample.donutDarkRatio,
         fillScore: sample.fillScore,
+        localDrop,
+        localDropRatio,
+        localDonutDrop,
+        localDonutP25Drop,
+        localMedianDrop,
         dropAbs: 0,
         dropRatio: 0,
         donutDropAbs: 0,
@@ -1841,46 +2181,45 @@ export function processCameraFrame(
       };
     });
 
-    // Urutkan dari paling terang (kosong) ke paling gelap (terisi) berdasarkan effLum
-    const sortedByBrightest = [...rowScores].sort((a, b) => b.effLum - a.effLum);
+    // Urutkan dari bulatan paling bersih/kosong (localDrop terkecil relatif thd kertas lokalnya sendiri!)
+    const sortedByCleanest = [...rowScores].sort((a, b) => a.localDropRatio - b.localDropRatio);
     const isMaQuestion = qKey.type === 'PGK' || qKey.answers.length > 1;
 
-    // Referensi bulatan kosong diambil dari 2-3 bulatan paling terang di baris tersebut
-    const emptyRefLum = isMaQuestion
-      ? (sortedByBrightest[0].effLum + sortedByBrightest[1].effLum) / 2
-      : (sortedByBrightest[0].effLum +
-          sortedByBrightest[1].effLum +
-          sortedByBrightest[2].effLum) /
+    const emptyBaseDrop = isMaQuestion
+      ? (sortedByCleanest[0].localDrop + sortedByCleanest[1].localDrop) / 2
+      : (sortedByCleanest[0].localDrop +
+          sortedByCleanest[1].localDrop +
+          sortedByCleanest[2].localDrop) /
         3;
-    const emptyRefDonut = isMaQuestion
-      ? (sortedByBrightest[0].donutLum + sortedByBrightest[1].donutLum) / 2
-      : (sortedByBrightest[0].donutLum +
-          sortedByBrightest[1].donutLum +
-          sortedByBrightest[2].donutLum) /
+    const emptyBaseDonutDrop = isMaQuestion
+      ? (sortedByCleanest[0].localDonutDrop + sortedByCleanest[1].localDonutDrop) / 2
+      : (sortedByCleanest[0].localDonutDrop +
+          sortedByCleanest[1].localDonutDrop +
+          sortedByCleanest[2].localDonutDrop) /
         3;
-    const emptyRefDonutP25 = isMaQuestion
-      ? (sortedByBrightest[0].donutP25Lum + sortedByBrightest[1].donutP25Lum) / 2
-      : (sortedByBrightest[0].donutP25Lum +
-          sortedByBrightest[1].donutP25Lum +
-          sortedByBrightest[2].donutP25Lum) /
+    const emptyBaseDonutP25Drop = isMaQuestion
+      ? (sortedByCleanest[0].localDonutP25Drop + sortedByCleanest[1].localDonutP25Drop) / 2
+      : (sortedByCleanest[0].localDonutP25Drop +
+          sortedByCleanest[1].localDonutP25Drop +
+          sortedByCleanest[2].localDonutP25Drop) /
         3;
-    const emptyRefMedian = isMaQuestion
-      ? (sortedByBrightest[0].medianLum + sortedByBrightest[1].medianLum) / 2
-      : (sortedByBrightest[0].medianLum +
-          sortedByBrightest[1].medianLum +
-          sortedByBrightest[2].medianLum) /
+    const emptyBaseMedianDrop = isMaQuestion
+      ? (sortedByCleanest[0].localMedianDrop + sortedByCleanest[1].localMedianDrop) / 2
+      : (sortedByCleanest[0].localMedianDrop +
+          sortedByCleanest[1].localMedianDrop +
+          sortedByCleanest[2].localMedianDrop) /
         3;
 
     const emptyNoise = isMaQuestion
-      ? Math.max(2.6, sortedByBrightest[0].effLum - sortedByBrightest[1].effLum)
-      : Math.max(2.6, sortedByBrightest[0].effLum - sortedByBrightest[2].effLum);
+      ? Math.max(3.0, Math.abs(sortedByCleanest[1].localDrop - sortedByCleanest[0].localDrop))
+      : Math.max(3.0, Math.abs(sortedByCleanest[2].localDrop - sortedByCleanest[0].localDrop));
 
     rowScores.forEach((b) => {
-      b.dropAbs = Math.max(0, emptyRefLum - b.effLum);
-      b.dropRatio = b.dropAbs / Math.max(65, emptyRefLum);
-      b.donutDropAbs = Math.max(0, emptyRefDonut - b.donutLum);
-      b.donutP25Drop = Math.max(0, emptyRefDonutP25 - b.donutP25Lum);
-      b.medianDropAbs = Math.max(0, emptyRefMedian - b.medianLum);
+      b.dropAbs = Math.max(0, b.localDrop - emptyBaseDrop);
+      b.dropRatio = b.dropAbs / Math.max(60, b.paperLum);
+      b.donutDropAbs = Math.max(0, b.localDonutDrop - emptyBaseDonutDrop);
+      b.donutP25Drop = Math.max(0, b.localDonutP25Drop - emptyBaseDonutP25Drop);
+      b.medianDropAbs = Math.max(0, b.localMedianDrop - emptyBaseMedianDrop);
     });
 
     const rowMinDropRatio = isMaQuestion ? minDropRatio * 0.88 : minDropRatio;
@@ -1888,14 +2227,12 @@ export function processCameraFrame(
     const rowMinDarkRatio = isMaQuestion ? minDarkRatio * 0.88 : minDarkRatio;
     const rowMinDonutDarkRatio = isMaQuestion ? minDonutDarkRatio * 0.88 : minDonutDarkRatio;
 
-    // Dual-Path Verification yang SANGAT PEKA pada arsiran pensil tipis maupun silang/centang pulpen,
-    // namun tetap 100% KEBAL terhadap bulatan kosong (karena zona cincin donut bebas-huruf = 0 tinta cetak):
     let filled = rowScores.filter((b) => {
       const beatsNoise =
-        b.dropAbs >= emptyNoise * (isMaQuestion ? 1.75 : noiseMultiplier) ||
-        (b.darkRatio >= 0.42 && b.donutDarkRatio >= 0.34 && b.dropRatio >= 0.14);
+        b.dropAbs >= emptyNoise * (isMaQuestion ? 1.8 : noiseMultiplier) ||
+        (b.darkRatio >= 0.45 && b.donutDarkRatio >= 0.36 && b.dropRatio >= 0.14);
 
-      // Jalur A: Arsiran pensil 2B (tebal maupun tipis) atau pulpen penuh
+      // Jalur A: Arsiran pensil 2B maupun pulpen penuh
       const isShadedMark =
         b.dropAbs >= rowMinDropAbs &&
         b.dropRatio >= rowMinDropRatio &&
@@ -1904,30 +2241,28 @@ export function processCameraFrame(
         b.donutDropAbs >= rowMinDropAbs * 0.72 &&
         (b.medianDropAbs >= rowMinDropAbs * 0.45 ||
           b.donutP25Drop >= minDonutP25Drop ||
-          b.darkRatio >= 0.34) &&
+          b.darkRatio >= 0.36) &&
         beatsNoise;
 
-      // Jalur B: Goresan tanda silang (X) / centang (✓) pulpen tipis di dalam zona donut bebas-huruf
+      // Jalur B: Goresan silang (X) / centang (✓) pulpen tipis di dalam zona donut bebas-huruf
       const isPenStrokeMark =
-        b.donutDarkRatio >= Math.max(0.12, rowMinDonutDarkRatio * 0.92) &&
-        b.donutP25Drop >= minDonutP25Drop + 4 &&
-        b.donutDropAbs >= Math.max(8.5, rowMinDropAbs * 0.75) &&
-        b.dropAbs >= Math.max(9.0, emptyNoise * 1.85);
+        b.donutDarkRatio >= Math.max(0.14, rowMinDonutDarkRatio * 0.90) &&
+        b.donutP25Drop >= minDonutP25Drop + 5 &&
+        b.donutDropAbs >= Math.max(10.5, rowMinDropAbs * 0.78) &&
+        b.dropAbs >= Math.max(10.5, emptyNoise * 1.95);
 
       return isShadedMark || isPenStrokeMark;
     });
 
-    // Untuk soal MA (Multiple Answer), jika siswa menghitamkan >1 bulatan dan salah satu bulatan sedikit lebih tipis,
-    // tangkap bulatan pendamping HANYA jika zona donut bebas-hurufnya juga benar-benar diarsir gelap
     if (isMaQuestion && filled.length >= 1 && filled.length < qKey.answers.length) {
       const topFilledDrop = Math.max(...filled.map((f) => f.dropAbs));
       const additional = rowScores.filter(
         (b) =>
           !filled.some((f) => f.opt === b.opt) &&
-          b.dropAbs >= Math.max(10.0, topFilledDrop * 0.48) &&
-          b.darkRatio >= 0.15 &&
-          b.donutDarkRatio >= 0.12 &&
-          b.donutDropAbs >= 8.5
+          b.dropAbs >= Math.max(11.5, topFilledDrop * 0.48) &&
+          b.darkRatio >= 0.17 &&
+          b.donutDarkRatio >= 0.14 &&
+          b.donutDropAbs >= 9.5
       );
       if (additional.length > 0 && filled.length + additional.length <= 4) {
         filled = [...filled, ...additional].sort(
@@ -1937,16 +2272,14 @@ export function processCameraFrame(
     }
 
     // Disambiguasi objektif untuk soal MC (Pilihan Ganda tunggal / PG):
-    // Jika ada 2 bulatan terdeteksi (misal 1 jawaban akhir yang hitam pekat dan 1 bekas hapusan yang jauh lebih samar),
-    // pilih bulatan yang jauh lebih gelap secara objektif (TANPA melihat kunci jawaban!).
     if (!isMaQuestion && filled.length > 1) {
       const ranked = [...filled].sort((a, b) => b.dropAbs - a.dropAbs);
       const top1 = ranked[0];
       const top2 = ranked[1];
       if (
-        top1.dropAbs >= top2.dropAbs * 1.45 ||
-        top1.dropAbs - top2.dropAbs >= 18.0 ||
-        top1.darkRatio >= top2.darkRatio + 0.22
+        top1.dropAbs >= top2.dropAbs * 1.42 ||
+        top1.dropAbs - top2.dropAbs >= 16.0 ||
+        top1.darkRatio >= top2.darkRatio + 0.20
       ) {
         filled = [top1];
       }
@@ -1985,7 +2318,6 @@ export function processCameraFrame(
         ctx.strokeRect(f.cx - f.r, f.cy - f.r, f.r * 2, f.r * 2);
       });
     } else if (evalRes.status === 'parsial') {
-      // Penilaian Humanis: jawaban parsial (MA sebagian benar atau MC dengan bekas hapusan) tetap dihitung membantu capaian siswa
       benar++;
       if (!isMaQuestion) {
         statusRagu = true;
@@ -2029,5 +2361,6 @@ export function processCameraFrame(
     detectedMapel,
     detectedExamId: gradingExam.id,
     detectedJumlahSoal,
+    uprightScore,
   };
 }

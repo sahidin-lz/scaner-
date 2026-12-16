@@ -135,12 +135,36 @@ export default function CameraScanner({
 
   useEffect(() => {
     setOverrideMapel(exam.mapel);
-  }, [exam.mapel]);
+  }, [exam.id, exam.mapel]);
+
+  useEffect(() => {
+    if (!lastResultRef.current && preferredDefaultKelas) {
+      setOverrideKelas(preferredDefaultKelas);
+      setOverrideNama('');
+    }
+  }, [exam.id, preferredDefaultKelas]);
 
   const targetClassForStudents =
     overrideKelas && overrideKelas !== 'SEMUA'
       ? overrideKelas
       : preferredDefaultKelas;
+
+  const resolveGradingExamForClass = useCallback(
+    (targetKelas?: string): Exam => {
+      const kls = (targetKelas || targetClassForStudents || exam.kelas || '').trim().toLowerCase();
+      const mapel = (exam.mapel || '').trim().toLowerCase();
+      if (kls && mapel && exams.length > 0) {
+        const matched = exams.find(
+          (e) =>
+            e.mapel.trim().toLowerCase() === mapel &&
+            e.kelas.trim().toLowerCase() === kls
+        );
+        if (matched) return matched;
+      }
+      return exam;
+    },
+    [exam, exams, targetClassForStudents]
+  );
 
   // Daftar siswa untuk kelas aktif (dengan fallback pintar jika nama kelas di paket ujian bersifat umum seperti "Kelas 10")
   const classStudents = React.useMemo(() => {
@@ -573,7 +597,8 @@ export default function CameraScanner({
       if (!ctx) return;
       ctx.drawImage(rawFrameBackupRef.current, 0, 0);
       const matchedExam =
-        (lastResult?.examId && exams.find((e) => e.id === lastResult.examId)) || exam;
+        (lastResult?.examId && exams.find((e) => e.id === lastResult.examId)) ||
+        resolveGradingExamForClass(overrideKelas);
       const reprocessed = processCameraFrame(
         workCanvas,
         matchedExam,
@@ -586,24 +611,24 @@ export default function CameraScanner({
       setAutoSavePaused(true);
       setLastResult((prev) => ({
         ...reprocessed,
-        examId: prev?.examId || reprocessed.examId,
-        detectedExamId: prev?.detectedExamId || reprocessed.detectedExamId,
+        examId: matchedExam.id,
+        detectedExamId: matchedExam.id,
         studentId: prev?.studentId || reprocessed.studentId,
         kelas: overrideKelas || reprocessed.kelas,
         presensi: overridePresensi || reprocessed.presensi,
         nama: overrideNama || reprocessed.nama,
-        mapel: overrideMapel || reprocessed.mapel,
+        mapel: overrideMapel || matchedExam.mapel || reprocessed.mapel,
         qrRead: false,
       }));
     },
     [
-      exam,
       exams,
       lastResult?.examId,
       overrideKelas,
       overrideMapel,
       overrideNama,
       overridePresensi,
+      resolveGradingExamForClass,
       students,
     ]
   );
@@ -649,12 +674,14 @@ export default function CameraScanner({
     saveRawCanvasBackup(canvas);
     triggerScanFeedback();
 
-    // Mode Cepat Tanpa Jeda QR: langsung hitung jawaban & nilai LJK dengan teliti (< 30ms!)
+    const gradingExam = resolveGradingExamForClass(overrideKelas);
+
+    // Mode Cepat Tanpa Jeda QR: langsung hitung jawaban & nilai LJK dengan teliti (< 35ms!)
     window.setTimeout(() => {
       try {
         const result = processCameraFrame(
           canvas,
-          exam,
+          gradingExam,
           students,
           sensitivity,
           exams,
@@ -674,8 +701,9 @@ export default function CameraScanner({
   }, [
     applyClassAndStudentOverride,
     cameraOn,
-    exam,
     exams,
+    overrideKelas,
+    resolveGradingExamForClass,
     saveRawCanvasBackup,
     sensitivity,
     students,
@@ -749,13 +777,19 @@ export default function CameraScanner({
     return () => window.clearTimeout(t);
   }, [recentSavedToast]);
 
-  // Loop Super Cepat & Ringan Ramah HP (interval 130ms, tanpa jeda QR): fokus 100% kunci 4 sudut LJK!
+  // Loop Super Cepat & Stabil Ramah HP: kunci 4 sudut LJK pada 420x297 + cek kestabilan tangan/autofokus
   useEffect(() => {
     if (!cameraOn || lastResult || isProcessingCapture) return;
 
     let cancelled = false;
     let timerId = 0;
     let consecutiveReady = 0;
+    let prevCorners: {
+      tl: { x: number; y: number } | null;
+      tr: { x: number; y: number } | null;
+      bl: { x: number; y: number } | null;
+      br: { x: number; y: number } | null;
+    } | null = null;
 
     const tick = () => {
       if (cancelled || capturingLockRef.current) return;
@@ -777,17 +811,43 @@ export default function CameraScanner({
         const sx = (vw - cropW) / 2;
         const sy = (vh - cropH) / 2;
 
-        // Deteksi 4 sudut anchor LJK ringan pada 320x226 (~2.5ms) tanpa beban pembacaan QR
-        probe.width = 320;
-        probe.height = 226;
+        probe.width = 420;
+        probe.height = 297;
         const pCtx = probe.getContext('2d', { willReadFrequently: true });
         if (pCtx) {
           pCtx.drawImage(video, sx, sy, cropW, cropH, 0, 0, probe.width, probe.height);
           const detection = probeLiveFrame(pCtx, probe.width, probe.height);
           const inCooldown = now < cooldownUntilRef.current;
 
+          let isSteady = false;
+          if (
+            detection.readyToCapture &&
+            detection.corners.tl &&
+            detection.corners.tr &&
+            detection.corners.bl &&
+            detection.corners.br
+          ) {
+            if (
+              prevCorners?.tl &&
+              prevCorners.tr &&
+              prevCorners.bl &&
+              prevCorners.br
+            ) {
+              const maxShift = Math.max(
+                Math.hypot(detection.corners.tl.x - prevCorners.tl.x, detection.corners.tl.y - prevCorners.tl.y),
+                Math.hypot(detection.corners.tr.x - prevCorners.tr.x, detection.corners.tr.y - prevCorners.tr.y),
+                Math.hypot(detection.corners.bl.x - prevCorners.bl.x, detection.corners.bl.y - prevCorners.bl.y),
+                Math.hypot(detection.corners.br.x - prevCorners.br.x, detection.corners.br.y - prevCorners.br.y)
+              );
+              isSteady = maxShift <= 5.0;
+            }
+            prevCorners = detection.corners;
+          } else {
+            prevCorners = null;
+          }
+
           if (detection.readyToCapture && !inCooldown) {
-            consecutiveReady += 1;
+            consecutiveReady = isSteady ? consecutiveReady + 1 : 1;
           } else {
             consecutiveReady = 0;
           }
@@ -813,9 +873,10 @@ export default function CameraScanner({
               : nextCornerState
           );
 
-          // Begitu 4 sudut kotak hitam terkunci stabil (2 tick ~260ms), langsung jepret & hitung nilai!
-          if (autoCaptureEnabled && !inCooldown && consecutiveReady >= 2) {
+          // Jepret hanya setelah 3 frame berurutan sudut terkunci & tangan/autofokus stabil (~390ms)
+          if (autoCaptureEnabled && !inCooldown && consecutiveReady >= 3) {
             consecutiveReady = 0;
+            prevCorners = null;
             handleCapture();
             return;
           }
@@ -849,58 +910,52 @@ export default function CameraScanner({
         img.src = imgUrl;
       });
 
-      // Beri jeda 16ms agar indikator "Menghitung Jawaban..." langsung muncul di HP
       await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
 
-      const orientations: Array<0 | 90 | 270> =
-        img.height > img.width ? [0, 90, 270] : [0, 90];
+      const gradingExam = resolveGradingExamForClass(overrideKelas);
+      // Prioritaskan orientasi horizontal terlebih dahulu; tetap uji rotasi 180°/90°/270° agar foto terbalik/vertikal tetap akurat
+      const orientations: Array<0 | 180 | 90 | 270> =
+        img.height > img.width ? [90, 270, 0, 180] : [0, 180, 90, 270];
 
       let bestResult: ScanResult | null = null;
       let bestRawCanvas: HTMLCanvasElement | null = null;
-      let bestScoreRank = -1;
+      let bestScoreRank = -Infinity;
+
+      const maxDim = 1500;
 
       for (const angle of orientations) {
-        const testCanvas = document.createElement('canvas');
-        testCanvas.width = 1400;
-        testCanvas.height = 990;
-        const tCtx = testCanvas.getContext('2d', { willReadFrequently: true })!;
+        const isRotated90 = angle === 90 || angle === 270;
+        const srcW = isRotated90 ? img.height : img.width;
+        const srcH = isRotated90 ? img.width : img.height;
+        const fitScale = Math.min(1, maxDim / Math.max(srcW, srcH, 1));
+        const cw = Math.max(600, Math.round(srcW * fitScale));
+        const ch = Math.max(420, Math.round(srcH * fitScale));
+        const drawW = Math.round(img.width * fitScale);
+        const drawH = Math.round(img.height * fitScale);
 
-        if (angle === 0) {
-          tCtx.drawImage(img, 0, 0, testCanvas.width, testCanvas.height);
-        } else if (angle === 90) {
-          tCtx.save();
-          tCtx.translate(testCanvas.width / 2, testCanvas.height / 2);
-          tCtx.rotate(Math.PI / 2);
-          tCtx.drawImage(
-            img,
-            -testCanvas.height / 2,
-            -testCanvas.width / 2,
-            testCanvas.height,
-            testCanvas.width
-          );
-          tCtx.restore();
-        } else {
-          tCtx.save();
-          tCtx.translate(testCanvas.width / 2, testCanvas.height / 2);
-          tCtx.rotate(-Math.PI / 2);
-          tCtx.drawImage(
-            img,
-            -testCanvas.height / 2,
-            -testCanvas.width / 2,
-            testCanvas.height,
-            testCanvas.width
-          );
-          tCtx.restore();
+        const testCanvas = document.createElement('canvas');
+        testCanvas.width = cw;
+        testCanvas.height = ch;
+        const tCtx = testCanvas.getContext('2d', { willReadFrequently: true })!;
+        tCtx.fillStyle = '#ffffff';
+        tCtx.fillRect(0, 0, cw, ch);
+
+        tCtx.save();
+        tCtx.translate(cw / 2, ch / 2);
+        if (angle !== 0) {
+          tCtx.rotate((angle * Math.PI) / 180);
         }
+        tCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+        tCtx.restore();
 
         const rawCopy = document.createElement('canvas');
-        rawCopy.width = 1400;
-        rawCopy.height = 990;
+        rawCopy.width = cw;
+        rawCopy.height = ch;
         rawCopy.getContext('2d')?.drawImage(testCanvas, 0, 0);
 
         const candidate = processCameraFrame(
           testCanvas,
-          exam,
+          gradingExam,
           students,
           sensitivity,
           exams,
@@ -908,15 +963,17 @@ export default function CameraScanner({
           true
         );
         const answeredCount = candidate.benar + candidate.salah;
-        const anchorBonus = candidate.anchorsDetected ? 400 : 0;
-        const rank = anchorBonus + answeredCount * 15 + candidate.benar;
+        const anchorBonus = candidate.anchorsDetected ? 1200 : 0;
+        const uprightBonus = (candidate.uprightScore ?? 0) * 6;
+        const rank = anchorBonus + uprightBonus + answeredCount * 4;
 
         if (rank > bestScoreRank) {
           bestScoreRank = rank;
           bestResult = candidate;
           bestRawCanvas = rawCopy;
         }
-        if (candidate.anchorsDetected) {
+        // Hanya hentikan pencarian rotasi jika ke-4 sudut terkunci DAN orientasi sudah pasti tegak (bukan terbalik 180°)
+        if (candidate.anchorsDetected && (candidate.uprightScore ?? 0) >= 12) {
           break;
         }
       }
@@ -1067,8 +1124,14 @@ export default function CameraScanner({
           <select
             value={currentKelasLabel}
             onChange={(e) => {
-              onChangeActiveKelas(e.target.value);
-              setOverrideKelas(e.target.value);
+              const nextKls = e.target.value;
+              onChangeActiveKelas(nextKls);
+              setOverrideKelas(nextKls);
+              setOverrideNama('');
+              const matchedEx = resolveGradingExamForClass(nextKls);
+              if (matchedEx.id !== exam.id && onSelectExamId) {
+                onSelectExamId(matchedEx.id);
+              }
             }}
             className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-2 py-1.5 text-xs font-semibold cursor-pointer min-h-[40px] truncate"
           >
@@ -1379,6 +1442,24 @@ export default function CameraScanner({
                         setOverrideKelas(nextKls);
                         onChangeActiveKelas(nextKls);
                         setStudentSearchText('');
+
+                        const nextClassExam = resolveGradingExamForClass(nextKls);
+                        if (nextClassExam.id !== exam.id && onSelectExamId) {
+                          onSelectExamId(nextClassExam.id);
+                        }
+                        if (lastResult) {
+                          const recalced = recalculateResultWithManualAnswers(
+                            lastResult,
+                            lastResult.detailJawaban,
+                            nextClassExam
+                          );
+                          setLastResult({
+                            ...recalced,
+                            kelas: nextKls,
+                            detectedExamId: nextClassExam.id,
+                          });
+                        }
+
                         const nextClassList = students
                           .filter((s) => s.kelas.trim().toLowerCase() === nextKls.trim().toLowerCase())
                           .sort((a, b) =>
@@ -1577,6 +1658,15 @@ export default function CameraScanner({
                   ))}
                 </div>
               </div>
+
+              {lastResult.anchorsDetected === false && (
+                <div className="p-2.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Ke-4 kotak hitam sudut LJK belum terdeteksi penuh. Tekan <strong>Ulang</strong> dan pastikan seluruh kertas LJK masuk bingkai serta cukup cahaya.
+                  </span>
+                </div>
+              )}
 
               {lastResult.previewImage && (
                 <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-100">
